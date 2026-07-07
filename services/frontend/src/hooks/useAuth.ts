@@ -4,15 +4,19 @@ import {
   useState,
   useEffect,
   useCallback,
+  useMemo,
+  useRef,
   type ReactNode,
 } from "react";
 import { createElement } from "react";
+import { useNavigate, useLocation } from "react-router-dom";
 import {
   login as apiLogin,
   register as apiRegister,
   getMe,
   getToken,
   clearToken,
+  setAuthFailureHandler,
   type User,
 } from "../api/client";
 
@@ -32,6 +36,31 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [token, setTokenState] = useState<string | null>(getToken());
   const [isLoading, setIsLoading] = useState(true);
+  const navigate = useNavigate();
+  const location = useLocation();
+
+  // Track the current location in a ref so the auth-failure handler always
+  // captures the latest route without re-registering on every navigation.
+  const locationRef = useRef(location);
+  locationRef.current = location;
+
+  // Handle 401s from the API client: log out once and redirect via the
+  // router (preserving the attempted location for redirect-after-login).
+  // Idempotent — concurrent 401s trigger exactly one navigation because the
+  // first invocation clears the token and later ones no-op.
+  useEffect(() => {
+    setAuthFailureHandler(() => {
+      if (!getToken()) return; // already logged out
+      clearToken();
+      setUser(null);
+      setTokenState(null);
+      navigate("/login", {
+        state: { from: locationRef.current },
+        replace: true,
+      });
+    });
+    return () => setAuthFailureHandler(null);
+  }, [navigate]);
 
   useEffect(() => {
     const existingToken = getToken();
@@ -79,15 +108,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setTokenState(null);
   }, []);
 
-  const value: AuthContextType = {
-    user,
-    token,
-    isAuthenticated: !!user && !!token,
-    isLoading,
-    login,
-    register,
-    logout,
-  };
+  // Memoized so re-renders from navigation (useLocation) don't churn consumers
+  const value: AuthContextType = useMemo(
+    () => ({
+      user,
+      token,
+      isAuthenticated: !!user && !!token,
+      isLoading,
+      login,
+      register,
+      logout,
+    }),
+    [user, token, isLoading, login, register, logout]
+  );
 
   return createElement(AuthContext.Provider, { value }, children);
 }

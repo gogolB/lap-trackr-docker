@@ -7,6 +7,7 @@ import {
   getSampleFrameUrl,
   type TipDetection,
 } from "../api/client";
+import { useAuthedImage } from "../hooks/useAuthedImage";
 
 const MARKER_RADIUS = 10;
 const COLORS: Record<string, string> = {
@@ -45,6 +46,12 @@ export default function TipInitPage() {
     queryFn: () => getTipInit(id!),
     enabled: !!id,
   });
+
+  // Fetch the sample frame with the Authorization header (no token in URL)
+  // and render it from an object URL.
+  const { objectUrl: frameUrl, error: frameError } = useAuthedImage(
+    id && selectedFrame ? getSampleFrameUrl(id, selectedFrame) : null
+  );
 
   // Initialize markers from detections
   useEffect(() => {
@@ -324,14 +331,20 @@ export default function TipInitPage() {
       {selectedFrame && id && (
         <div className="card overflow-hidden p-0">
           <div className="relative">
-            <img
-              ref={imgRef}
-              src={getSampleFrameUrl(id, selectedFrame)}
-              alt={selectedFrame}
-              className="hidden"
-              crossOrigin="anonymous"
-              onLoad={draw}
-            />
+            {frameError && (
+              <div className="rounded-lg bg-red-400/10 px-4 py-3 text-sm text-red-400">
+                Failed to load sample frame.
+              </div>
+            )}
+            {frameUrl && (
+              <img
+                ref={imgRef}
+                src={frameUrl}
+                alt={selectedFrame}
+                className="hidden"
+                onLoad={draw}
+              />
+            )}
             <canvas
               ref={canvasRef}
               className="w-full cursor-crosshair"

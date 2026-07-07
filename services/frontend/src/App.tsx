@@ -57,8 +57,9 @@ export default function App() {
   return (
     <ErrorBoundary>
     <QueryClientProvider client={queryClient}>
-      <AuthProvider>
-        <BrowserRouter>
+      {/* AuthProvider is inside BrowserRouter so it can navigate on 401 */}
+      <BrowserRouter>
+        <AuthProvider>
           <Routes>
             {/* Public route */}
             <Route path="/login" element={<LoginPage />} />
@@ -84,8 +85,8 @@ export default function App() {
             {/* Fallback */}
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
-        </BrowserRouter>
-      </AuthProvider>
+        </AuthProvider>
+      </BrowserRouter>
     </QueryClientProvider>
     </ErrorBoundary>
   );

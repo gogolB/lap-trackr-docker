@@ -12,6 +12,32 @@ function clearToken(): void {
   localStorage.removeItem("lap_trackr_token");
 }
 
+// ---- Auth failure handling ----
+//
+// Instead of hard-redirecting via window.location (which fires once per
+// concurrent in-flight request, forces a full page reload, and loses the
+// "from" location), the auth provider registers a handler here that clears
+// auth state and navigates via react-router. The handler is idempotent, so
+// concurrent 401s trigger exactly one navigation.
+
+type AuthFailureHandler = () => void;
+
+let authFailureHandler: AuthFailureHandler | null = null;
+
+export function setAuthFailureHandler(fn: AuthFailureHandler | null): void {
+  authFailureHandler = fn;
+}
+
+function handleUnauthorized(): never {
+  if (authFailureHandler) {
+    authFailureHandler();
+  } else {
+    // Fallback when no handler is registered (e.g., outside the app shell)
+    clearToken();
+  }
+  throw new Error("Unauthorized");
+}
+
 async function request<T>(
   path: string,
   options: RequestInit = {}
@@ -36,9 +62,7 @@ async function request<T>(
     });
 
     if (response.status === 401) {
-      clearToken();
-      window.location.href = "/login";
-      throw new Error("Unauthorized");
+      handleUnauthorized();
     }
 
     if (!response.ok) {
@@ -191,21 +215,97 @@ export async function getSessionProgress(id: string): Promise<JobProgress> {
   return request<JobProgress>(`/api/sessions/${id}/progress`);
 }
 
+/** Extract a filename from a Content-Disposition header, if present. */
+function parseContentDispositionFilename(header: string | null): string | null {
+  if (!header) return null;
+
+  // RFC 5987: filename*=UTF-8''encoded-name
+  const utf8Match = header.match(/filename\*\s*=\s*utf-8''([^;]+)/i);
+  if (utf8Match) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim());
+    } catch {
+      // Fall through to the plain filename= forms
+    }
+  }
+
+  const quotedMatch = header.match(/filename\s*=\s*"([^"]+)"/i);
+  if (quotedMatch) return quotedMatch[1];
+
+  const bareMatch = header.match(/filename\s*=\s*([^;]+)/i);
+  if (bareMatch) return bareMatch[1].trim();
+
+  return null;
+}
+
+/**
+ * Fetch a protected binary resource with the Authorization header (never a
+ * ?token= query param, which would leak the JWT into access logs, browser
+ * history, and Referer headers) and return the response body as a Blob.
+ */
+export async function fetchAuthedBlob(path: string): Promise<Blob> {
+  const token = getToken();
+  if (!token) {
+    throw new Error("Not authenticated");
+  }
+
+  const response = await fetch(`${BASE_URL}${path}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+
+  if (response.status === 401) {
+    handleUnauthorized();
+  }
+
+  if (!response.ok) {
+    const errorBody = await response.text().catch(() => "");
+    throw new Error(
+      `API Error ${response.status}: ${errorBody || response.statusText}`
+    );
+  }
+
+  return response.blob();
+}
+
 export async function downloadSession(id: string): Promise<void> {
   const token = getToken();
   if (!token) {
     throw new Error("Not authenticated");
   }
 
-  // Use native browser download — handles large files with built-in progress bar
-  // instead of loading the entire ZIP into browser memory via blob()
-  const downloadUrl = `${BASE_URL}/api/sessions/${id}/download?token=${encodeURIComponent(token)}`;
-  const a = document.createElement("a");
-  a.href = downloadUrl;
-  a.style.display = "none";
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
+  const response = await fetch(`${BASE_URL}/api/sessions/${id}/download`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+
+  if (response.status === 401) {
+    handleUnauthorized();
+  }
+
+  if (!response.ok) {
+    const errorBody = await response.text().catch(() => "");
+    throw new Error(
+      `API Error ${response.status}: ${errorBody || response.statusText}`
+    );
+  }
+
+  const filename =
+    parseContentDispositionFilename(
+      response.headers.get("Content-Disposition")
+    ) ?? `session_${id}.zip`;
+
+  const blob = await response.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement("a");
+    a.href = objectUrl;
+    a.download = filename;
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
 }
 
 // ---- Grading ----
@@ -537,11 +637,13 @@ export async function updateTipInit(
   });
 }
 
+/**
+ * Path to a session sample frame. This endpoint requires authentication —
+ * fetch it with the Authorization header (see useAuthedImage) rather than
+ * embedding a ?token= query param in the URL.
+ */
 export function getSampleFrameUrl(id: string, filename: string): string {
-  const token = getToken();
-  return `${BASE_URL}/api/sessions/${id}/sample-frame/${filename}${
-    token ? `?token=${token}` : ""
-  }`;
+  return `${BASE_URL}/api/sessions/${id}/sample-frame/${encodeURIComponent(filename)}`;
 }
 
 // ---- System Health ----
