@@ -20,8 +20,17 @@ DATABASE_URL: str = (
 DATA_DIR: str = os.environ.get("DATA_DIR", "/data")
 MODELS_DIR: str = os.environ.get("MODELS_DIR", "/data/models")
 
-# SVO2 loader settings
+# SVO2 loader settings.  The exporter writes depth frames at this stride, so
+# it doubles as the storage contract between the export and grading paths.
 FRAME_SAMPLE_INTERVAL: int = int(os.environ.get("FRAME_SAMPLE_INTERVAL", "5"))
+
+# Post-grade retention: when true, delete the full-resolution MP4s and depth
+# archive after a successful grade (only if the SVO2 recording and playback
+# proxy exist, so everything remains regenerable).  Default stays false until
+# the on-demand regeneration endpoints exist.
+CLEANUP_AFTER_GRADE: bool = os.environ.get(
+    "CLEANUP_AFTER_GRADE", "false"
+).strip().lower() in ("1", "true", "yes", "on")
 
 # Placeholder camera intrinsics (ZED 2i typical values at 720p)
 CAMERA_FX: float = float(os.environ.get("CAMERA_FX", "700.0"))

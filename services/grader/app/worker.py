@@ -7,13 +7,15 @@ import logging
 import signal
 import sys
 import traceback
+from pathlib import Path
 
 import redis
 
-from app.config import REDIS_URL
+from app.config import CLEANUP_AFTER_GRADE, REDIS_URL
 from app.db import save_error, save_results, update_session_status
 from app.pipeline import grade, run_pipeline
 from app.progress import clear_progress, publish_progress, resolve_camera_config
+from app.retention import cleanup_after_grade
 
 logging.basicConfig(
     level=logging.INFO,
@@ -50,6 +52,27 @@ def _recover_inflight_jobs(redis_client: redis.Redis) -> None:
         logger.warning("Requeued in-flight job from previous run: %s", raw[:200])
     if requeued:
         logger.info("Requeued %d job(s) from '%s' back onto '%s'", requeued, PROCESSING_KEY, QUEUE_KEY)
+
+
+def _run_post_grade_cleanup(session_id: str, job: dict) -> None:
+    """Delete regenerable full-res artifacts after a successful grade.
+
+    Best-effort: a cleanup failure must never fail an already-graded session.
+    """
+    svo_path = job.get("on_axis_path") or job.get("off_axis_path")
+    if not svo_path:
+        return
+    try:
+        summary = cleanup_after_grade(Path(svo_path).parent)
+        logger.info(
+            "Session %s: post-grade cleanup freed %.1f MB (deleted=%s, kept=%s)",
+            session_id,
+            summary["freed_bytes"] / 1e6,
+            summary["deleted"],
+            summary["kept"],
+        )
+    except Exception:
+        logger.warning("Session %s: post-grade cleanup failed", session_id, exc_info=True)
 
 
 def main() -> None:
@@ -99,6 +122,8 @@ def main() -> None:
                 publish_progress(redis_client, session_id, "complete", 1, 1)
                 save_results(session_id, results)
                 update_session_status(session_id, "graded")
+                if CLEANUP_AFTER_GRADE:
+                    _run_post_grade_cleanup(session_id, job)
                 clear_progress(redis_client, session_id)
                 logger.info("Session %s: grading complete", session_id)
 

@@ -4,6 +4,7 @@ psycopg2-binary>=2.9,<3.0
 numpy>=1.26,<2.0
 scipy>=1.11,<1.15
 opencv-python-headless>=4.10,<5.0
+zstandard>=0.22,<1.0
 ultralytics>=8.3,<9.0
 # VCS deps pinned to upstream HEAD as of 2026-07-07
 git+https://github.com/facebookresearch/co-tracker.git@82e02e8029753ad4ef13cf06be7f4fc5facdda4d
