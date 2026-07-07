@@ -215,29 +215,6 @@ export async function getSessionProgress(id: string): Promise<JobProgress> {
   return request<JobProgress>(`/api/sessions/${id}/progress`);
 }
 
-/** Extract a filename from a Content-Disposition header, if present. */
-function parseContentDispositionFilename(header: string | null): string | null {
-  if (!header) return null;
-
-  // RFC 5987: filename*=UTF-8''encoded-name
-  const utf8Match = header.match(/filename\*\s*=\s*utf-8''([^;]+)/i);
-  if (utf8Match) {
-    try {
-      return decodeURIComponent(utf8Match[1].trim());
-    } catch {
-      // Fall through to the plain filename= forms
-    }
-  }
-
-  const quotedMatch = header.match(/filename\s*=\s*"([^"]+)"/i);
-  if (quotedMatch) return quotedMatch[1];
-
-  const bareMatch = header.match(/filename\s*=\s*([^;]+)/i);
-  if (bareMatch) return bareMatch[1].trim();
-
-  return null;
-}
-
 /**
  * Fetch a protected binary resource with the Authorization header (never a
  * ?token= query param, which would leak the JWT into access logs, browser
@@ -267,45 +244,23 @@ export async function fetchAuthedBlob(path: string): Promise<Blob> {
   return response.blob();
 }
 
+export interface DownloadUrl {
+  url: string;
+  expires_at: string;
+}
+
 export async function downloadSession(id: string): Promise<void> {
-  const token = getToken();
-  if (!token) {
-    throw new Error("Not authenticated");
-  }
+  // Ask the API for a short-lived signed URL, then hand it to the browser as
+  // a plain anchor navigation so the ZIP streams straight to disk instead of
+  // buffering the whole file in memory as a Blob.
+  const { url } = await request<DownloadUrl>(`/api/sessions/${id}/download-url`);
 
-  const response = await fetch(`${BASE_URL}/api/sessions/${id}/download`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-
-  if (response.status === 401) {
-    handleUnauthorized();
-  }
-
-  if (!response.ok) {
-    const errorBody = await response.text().catch(() => "");
-    throw new Error(
-      `API Error ${response.status}: ${errorBody || response.statusText}`
-    );
-  }
-
-  const filename =
-    parseContentDispositionFilename(
-      response.headers.get("Content-Disposition")
-    ) ?? `session_${id}.zip`;
-
-  const blob = await response.blob();
-  const objectUrl = URL.createObjectURL(blob);
-  try {
-    const a = document.createElement("a");
-    a.href = objectUrl;
-    a.download = filename;
-    a.style.display = "none";
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-  } finally {
-    URL.revokeObjectURL(objectUrl);
-  }
+  const a = document.createElement("a");
+  a.href = url;
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
 }
 
 // ---- Grading ----

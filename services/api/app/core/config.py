@@ -12,6 +12,9 @@ class Settings(BaseSettings):
     CALIBRATION_DIR: str = "/data/calibration"
     CAMERA_SERVICE_URL: str = "http://camera:8001"
     CORS_ORIGINS: str = "*"
+    # Public path prefix nginx serves the API under; used when building
+    # browser-facing signed download URLs.
+    PUBLIC_API_PREFIX: str = "/api"
 
     class Config:
         env_file = ".env"

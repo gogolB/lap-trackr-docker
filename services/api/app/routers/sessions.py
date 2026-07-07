@@ -2,40 +2,177 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
+import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 from uuid import UUID
 
 import httpx
 import redis.asyncio as redis
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core.auth import get_current_user, get_current_user_or_token
+from app.core.auth import get_current_user, get_current_user_optional
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.redis import get_redis
+from app.core.signing import (
+    SIGNED_URL_TTL_SECONDS,
+    sign_download,
+    verify_download_signature,
+)
 from app.models.models import CameraConfig, Session, SessionStatus, User
 from app.routers import camera_config
-from app.schemas.schemas import SessionDetailOut, SessionOut, SessionStartRequest
+from app.schemas.schemas import (
+    SessionDetailOut,
+    SessionOut,
+    SessionRegenerateRequest,
+    SessionStartRequest,
+)
 
 router = APIRouter(prefix="/sessions", tags=["sessions"])
 logger = logging.getLogger("api.sessions")
 JOB_PROGRESS_KEY_PREFIX = "job_progress:"
 EXPORT_CANCEL_KEY_PREFIX = "export_cancel:"
+REGENERATE_ACTIVE_KEY_PREFIX = "regenerate_active:"
+REGENERATE_ACTIVE_TTL_SECONDS = 7200  # self-heals a crashed regenerate worker
 STAGE_FIELD_PREFIX = "stage__"
+
+# Downloadable session artifacts: relative path (POSIX) -> kind.  Anything
+# not matching one of these patterns is never listed or served.
+_ARTIFACT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"^(on|off)_axis\.svo2$"), "svo2"),
+    (re.compile(r"^(on|off)_axis_proxy\.mp4$"), "proxy"),
+    (re.compile(r"^(on|off)_axis_(left|right)\.mp4$"), "full_mp4"),
+    (re.compile(r"^(on|off)_axis_depth\.npz$"), "depth"),
+    (re.compile(r"^(on|off)_axis_depth_full\.npz$"), "depth_full"),
+    (re.compile(r"^results/[A-Za-z0-9_\-.]+\.(json|mp4)$"), "results"),
+]
 
 
 def _session_dir(session: Session) -> Path | None:
     if not session.on_axis_path:
         return None
     return Path(session.on_axis_path).parent
+
+
+def _artifact_kind(rel_name: str) -> str | None:
+    """Map an allowlisted artifact filename to its kind, or None if unknown."""
+    for pattern, kind in _ARTIFACT_PATTERNS:
+        if pattern.match(rel_name):
+            return kind
+    return None
+
+
+async def _get_session_for_download(
+    db: AsyncSession,
+    session_id: UUID,
+    current_user: User | None,
+    scope: str,
+    expires: int | None,
+    sig: str | None,
+) -> Session:
+    """Authorize a download via normal auth OR a valid unexpired signature."""
+    if current_user is not None:
+        result = await db.execute(
+            select(Session).where(
+                Session.id == session_id, Session.user_id == current_user.id
+            )
+        )
+    elif verify_download_signature(str(session_id), scope, expires, sig):
+        result = await db.execute(select(Session).where(Session.id == session_id))
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+        )
+    session = result.scalar_one_or_none()
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Session not found"
+        )
+    return session
+
+
+def _resolve_session_dir(session: Session) -> Path:
+    """Resolve the session directory on disk, enforcing the per-user prefix."""
+    if not session.on_axis_path:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="No session files found"
+        )
+    session_dir = Path(session.on_axis_path).parent.resolve()
+    allowed_prefix = Path(settings.DATA_DIR).resolve() / "users" / str(session.user_id)
+    if not str(session_dir).startswith(str(allowed_prefix)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied",
+        )
+    if not session_dir.exists():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Session directory not found on disk",
+        )
+    return session_dir
+
+
+def _resolve_artifact_path(session_dir: Path, filename: str) -> Path:
+    """Resolve an allowlisted artifact strictly inside the session directory."""
+    if _artifact_kind(filename) is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Unknown artifact"
+        )
+    file_path = (session_dir / filename).resolve()
+    if session_dir not in file_path.parents:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+        )
+    if not file_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found on disk"
+        )
+    return file_path
+
+
+def _scan_artifacts(session_dir: Path) -> list[dict]:
+    """List allowlisted downloadable files (top level plus results/)."""
+    candidates = sorted(session_dir.glob("*")) + sorted(
+        (session_dir / "results").glob("*")
+    )
+    entries: list[dict] = []
+    for file_path in candidates:
+        if not file_path.is_file() or file_path.is_symlink():
+            continue
+        rel_name = file_path.relative_to(session_dir).as_posix()
+        kind = _artifact_kind(rel_name)
+        if kind is None:
+            continue
+        entries.append(
+            {
+                "filename": rel_name,
+                "size_bytes": file_path.stat().st_size,
+                "kind": kind,
+            }
+        )
+    return entries
+
+
+def _signed_download_payload(session_id: UUID, scope: str, path: str, query: str = "") -> dict:
+    """Build the ``{"url", "expires_at"}`` response for a signed download URL."""
+    expires = int(time.time()) + SIGNED_URL_TTL_SECONDS
+    sig = sign_download(str(session_id), scope, expires)
+    url = f"{settings.PUBLIC_API_PREFIX}{path}?{query}expires={expires}&sig={sig}"
+    return {
+        "url": url,
+        "expires_at": datetime.fromtimestamp(expires, tz=timezone.utc).isoformat(),
+    }
 
 
 def _serialize_camera_config(config: CameraConfig | None) -> dict:
@@ -362,6 +499,15 @@ async def delete_session(
     await db.commit()
 
 
+async def _reject_if_regenerating(r: redis.Redis, session_id: UUID) -> None:
+    """Regenerate jobs read the SVO2s and write MP4s; block conflicting jobs."""
+    if await r.exists(f"{REGENERATE_ACTIVE_KEY_PREFIX}{session_id}"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An artifact regeneration is in progress for this session",
+        )
+
+
 @router.post("/{session_id}/grade", response_model=SessionOut)
 async def grade_session(
     session_id: UUID,
@@ -387,6 +533,7 @@ async def grade_session(
                 f"(current status: {session.status.value})"
             ),
         )
+    await _reject_if_regenerating(r, session_id)
 
     job_payload = _build_grading_job(session)
 
@@ -438,6 +585,7 @@ async def re_export_session(
             status_code=status.HTTP_409_CONFLICT,
             detail="Session does not have any recorded camera files",
         )
+    await _reject_if_regenerating(r, session_id)
 
     was_exporting = session.status == SessionStatus.exporting
     export_job = _build_export_job(
@@ -495,6 +643,7 @@ async def retry_session(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Only failed or export_failed sessions can be retried (current status: {session.status.value})",
         )
+    await _reject_if_regenerating(r, session_id)
 
     original_status = session.status
     if original_status == SessionStatus.export_failed:
@@ -532,6 +681,96 @@ async def retry_session(
 
     await db.refresh(session)
     return session
+
+
+@router.post("/{session_id}/regenerate", status_code=status.HTTP_202_ACCEPTED)
+async def regenerate_session_artifact(
+    session_id: UUID,
+    body: SessionRegenerateRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    r: redis.Redis = Depends(get_redis),
+):
+    """Queue regeneration of a cleaned-up export artifact from the stored SVO2s.
+
+    Regenerate jobs run on the export queue but never touch the session
+    status -- they produce side artifacts (a legacy full-frame depth archive
+    or the full-res MP4s) of an already-graded session.
+    """
+    result = await db.execute(
+        select(Session).where(
+            Session.id == session_id, Session.user_id == current_user.id
+        ).with_for_update()
+    )
+    session = result.scalar_one_or_none()
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Session not found"
+        )
+    if session.status in (
+        SessionStatus.recording,
+        SessionStatus.exporting,
+        SessionStatus.grading,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot regenerate while status is '{session.status.value}'",
+        )
+    svo_paths = [
+        p
+        for p in (session.on_axis_path, session.off_axis_path)
+        if p and Path(p).exists()
+    ]
+    if not svo_paths:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Session has no SVO2 recordings on disk to regenerate from",
+        )
+
+    job_payload = json.dumps(
+        {
+            "session_id": str(session.id),
+            "on_axis_path": session.on_axis_path,
+            "off_axis_path": session.off_axis_path,
+            "mode": "regenerate",
+            "artifact": body.artifact,
+        }
+    )
+    session.job_started_at = datetime.now(timezone.utc)
+    await db.commit()
+
+    regen_key = f"{REGENERATE_ACTIVE_KEY_PREFIX}{session_id}"
+    try:
+        # NX marker guards against concurrent regenerations; the worker
+        # deletes it when the job finishes (TTL covers worker crashes).
+        acquired = await r.set(
+            regen_key, body.artifact, nx=True, ex=REGENERATE_ACTIVE_TTL_SECONDS
+        )
+        if not acquired:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A regeneration job is already in progress for this session",
+            )
+        await r.delete(f"{JOB_PROGRESS_KEY_PREFIX}{session_id}")
+        await r.lpush("export_jobs", job_payload)
+    except HTTPException:
+        raise
+    except Exception:
+        logger.warning("Failed to enqueue regenerate job for session %s", session_id)
+        try:
+            await r.delete(regen_key)
+        except Exception:
+            pass
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to enqueue regeneration job",
+        )
+
+    return {
+        "session_id": str(session_id),
+        "artifact": body.artifact,
+        "status": "queued",
+    }
 
 
 @router.get("/{session_id}/progress")
@@ -602,42 +841,28 @@ EXCLUDED_EXTENSIONS = {".svo2"}
 async def download_session(
     session_id: UUID,
     include_raw: bool = Query(False, description="Include raw .svo2 recordings"),
-    current_user: User = Depends(get_current_user_or_token),
+    expires: int | None = Query(None, description="Signed-URL expiry (unix seconds)"),
+    sig: str | None = Query(None, description="Signed-URL HMAC signature"),
+    current_user: User | None = Depends(get_current_user_optional),
     db: AsyncSession = Depends(get_db),
 ):
     """Stream a ZIP of the session directory (MP4, NPZ, calibration, metadata, results).
 
     Raw .svo2 recordings are excluded by default (they require ZED SDK).
     Pass ?include_raw=true to include them.
+
+    Accepts either normal Bearer auth or a short-lived signed URL
+    (``expires`` + ``sig`` from ``GET /sessions/{id}/download-url``).
     """
-    result = await db.execute(
-        select(Session).where(
-            Session.id == session_id, Session.user_id == current_user.id
-        )
+    session = await _get_session_for_download(
+        db,
+        session_id,
+        current_user,
+        scope="zip_raw" if include_raw else "zip",
+        expires=expires,
+        sig=sig,
     )
-    session = result.scalar_one_or_none()
-    if session is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Session not found"
-        )
-
-    if not session.on_axis_path:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="No session files found"
-        )
-
-    session_dir = Path(session.on_axis_path).parent.resolve()
-    allowed_prefix = Path(settings.DATA_DIR).resolve() / "users" / str(current_user.id)
-    if not str(session_dir).startswith(str(allowed_prefix)):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied",
-        )
-    if not session_dir.exists():
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Session directory not found on disk",
-        )
+    session_dir = _resolve_session_dir(session)
 
     exclude = set() if include_raw else EXCLUDED_EXTENSIONS
 
@@ -667,6 +892,118 @@ async def download_session(
             "Content-Length": str(file_size),
             "X-Accel-Buffering": "no",
         },
+    )
+
+
+@router.get("/{session_id}/download-url")
+async def get_session_download_url(
+    session_id: UUID,
+    include_raw: bool = Query(False, description="Include raw .svo2 recordings"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Mint a short-lived signed URL for the whole-session ZIP download."""
+    result = await db.execute(
+        select(Session).where(
+            Session.id == session_id, Session.user_id == current_user.id
+        )
+    )
+    session = result.scalar_one_or_none()
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Session not found"
+        )
+
+    return _signed_download_payload(
+        session_id,
+        scope="zip_raw" if include_raw else "zip",
+        path=f"/sessions/{session_id}/download",
+        query="include_raw=true&" if include_raw else "",
+    )
+
+
+@router.get("/{session_id}/artifacts")
+async def list_session_artifacts(
+    session_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """List downloadable artifacts (SVO2s, proxies, MP4s, depth archives, results)."""
+    result = await db.execute(
+        select(Session).where(
+            Session.id == session_id, Session.user_id == current_user.id
+        )
+    )
+    session = result.scalar_one_or_none()
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Session not found"
+        )
+    session_dir = _resolve_session_dir(session)
+
+    return await asyncio.to_thread(_scan_artifacts, session_dir)
+
+
+# NOTE: registered before the greedy ``/artifacts/{filename:path}`` route so
+# ``.../artifacts/<name>/download-url`` matches here first.
+@router.get("/{session_id}/artifacts/{filename:path}/download-url")
+async def get_artifact_download_url(
+    session_id: UUID,
+    filename: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Mint a short-lived signed URL for a single session artifact."""
+    result = await db.execute(
+        select(Session).where(
+            Session.id == session_id, Session.user_id == current_user.id
+        )
+    )
+    session = result.scalar_one_or_none()
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Session not found"
+        )
+    session_dir = _resolve_session_dir(session)
+    _resolve_artifact_path(session_dir, filename)  # 404 unless allowlisted + on disk
+
+    return _signed_download_payload(
+        session_id,
+        scope=filename,
+        path=f"/sessions/{session_id}/artifacts/{quote(filename, safe='/')}",
+    )
+
+
+@router.get("/{session_id}/artifacts/{filename:path}")
+async def download_session_artifact(
+    session_id: UUID,
+    filename: str,
+    expires: int | None = Query(None, description="Signed-URL expiry (unix seconds)"),
+    sig: str | None = Query(None, description="Signed-URL HMAC signature"),
+    current_user: User | None = Depends(get_current_user_optional),
+    db: AsyncSession = Depends(get_db),
+):
+    """Stream a single allowlisted artifact from the session directory.
+
+    Accepts either normal Bearer auth or a short-lived signed URL
+    (``expires`` + ``sig`` from the artifact ``download-url`` endpoint).
+    """
+    session = await _get_session_for_download(
+        db,
+        session_id,
+        current_user,
+        scope=filename,
+        expires=expires,
+        sig=sig,
+    )
+    session_dir = _resolve_session_dir(session)
+    file_path = _resolve_artifact_path(session_dir, filename)
+
+    return FileResponse(
+        file_path,
+        media_type="application/octet-stream",
+        filename=file_path.name,
+        headers={"X-Accel-Buffering": "no"},
     )
 
 

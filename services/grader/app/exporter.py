@@ -154,13 +154,7 @@ def export_svo2(
         runtime = sl.RuntimeParameters()
         left_view = sl.VIEW.RIGHT if transform["swap_eyes"] else sl.VIEW.LEFT
         right_view = sl.VIEW.LEFT if transform["swap_eyes"] else sl.VIEW.RIGHT
-        use_right_depth = bool(transform["swap_eyes"]) and hasattr(sl.MEASURE, "DEPTH_RIGHT")
-        depth_measure = sl.MEASURE.DEPTH_RIGHT if use_right_depth else sl.MEASURE.DEPTH
-        if transform["swap_eyes"] and not use_right_depth:
-            logger.warning(
-                "swap_eyes enabled for %s but DEPTH_RIGHT is unavailable; using left-eye depth",
-                cam_name,
-            )
+        depth_measure, use_right_depth = _resolve_depth_measure(sl, transform, cam_name)
 
         while zed.grab(runtime) == sl.ERROR_CODE.SUCCESS:
             if should_cancel and should_cancel():
@@ -356,6 +350,247 @@ def export_svo2(
             _safe_unlink(export_meta_path)
         if release_errors and sys.exc_info()[0] is None:
             raise RuntimeError("Failed to finalize export writers: " + "; ".join(release_errors))
+
+
+def export_full_mp4(
+    svo2_path: str,
+    on_progress: Callable[[int, int], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+    camera_config: dict | None = None,
+) -> dict:
+    """Regenerate only the full-resolution left/right MP4s from an SVO2.
+
+    Used by the regenerate path after post-grade retention has deleted the
+    originals.  Writes ``{cam}_left.mp4`` and ``{cam}_right.mp4`` and nothing
+    else -- the proxy, depth archive, sample frames, tip-init files, and
+    export metadata are never touched.
+    """
+    import pyzed.sl as sl
+
+    path = Path(svo2_path)
+    session_dir = path.parent
+    cam_name = path.stem  # "on_axis" or "off_axis"
+    transform = get_camera_transform(camera_config, cam_name)
+
+    left_mp4_path = session_dir / f"{cam_name}_left.mp4"
+    right_mp4_path = session_dir / f"{cam_name}_right.mp4"
+
+    zed = sl.Camera()
+    init = sl.InitParameters()
+    init.set_from_svo_file(svo2_path)
+    init.svo_real_time_mode = False
+    init.depth_mode = sl.DEPTH_MODE.NONE  # video-only: skip the depth compute
+    init.coordinate_units = sl.UNIT.METER
+
+    status = zed.open(init)
+    if status != sl.ERROR_CODE.SUCCESS:
+        raise RuntimeError(f"Failed to open SVO2 '{svo2_path}': {status}")
+
+    total_frames = max(zed.get_svo_number_of_frames(), 0)
+
+    left_writer = None
+    right_writer = None
+    success = False
+    try:
+        info = zed.get_camera_information()
+        w = int(info.camera_configuration.resolution.width)
+        h = int(info.camera_configuration.resolution.height)
+        fps = int(info.camera_configuration.fps)
+        if fps <= 0:
+            fps = 30
+        out_w, out_h = transformed_dimensions(w, h, transform)
+
+        left_writer = _create_writer(left_mp4_path, fps, out_w, out_h)
+        right_writer = _create_writer(right_mp4_path, fps, out_w, out_h)
+
+        left_image = sl.Mat()
+        right_image = sl.Mat()
+        runtime = sl.RuntimeParameters()
+        left_view = sl.VIEW.RIGHT if transform["swap_eyes"] else sl.VIEW.LEFT
+        right_view = sl.VIEW.LEFT if transform["swap_eyes"] else sl.VIEW.RIGHT
+
+        frame_idx = 0
+        while zed.grab(runtime) == sl.ERROR_CODE.SUCCESS:
+            if should_cancel and should_cancel():
+                raise ExportCancelledError(
+                    f"Regeneration cancelled for session file '{svo2_path}'"
+                )
+
+            zed.retrieve_image(left_image, left_view)
+            zed.retrieve_image(right_image, right_view)
+            left_writer.write(
+                apply_transforms(left_image.get_data()[:, :, :3].copy(), transform)
+            )
+            right_writer.write(
+                apply_transforms(right_image.get_data()[:, :, :3].copy(), transform)
+            )
+            frame_idx += 1
+
+            if frame_idx % 10 == 0 and on_progress:
+                on_progress(frame_idx, total_frames)
+
+        if on_progress:
+            on_progress(frame_idx, max(total_frames, frame_idx, 1))
+
+        left_writer.release()
+        left_writer = None
+        right_writer.release()
+        right_writer = None
+
+        logger.info(
+            "Regenerated full-res MP4s for %s: %d frames → %s + %s",
+            svo2_path,
+            frame_idx,
+            left_mp4_path,
+            right_mp4_path,
+        )
+        success = True
+        return {
+            "left_mp4_path": str(left_mp4_path),
+            "right_mp4_path": str(right_mp4_path),
+            "frame_count": frame_idx,
+        }
+    finally:
+        release_errors: list[str] = []
+        if left_writer is not None:
+            try:
+                left_writer.release()
+            except Exception as exc:
+                release_errors.append(f"left writer: {exc}")
+                logger.warning("Failed to release left VideoWriter", exc_info=True)
+        if right_writer is not None:
+            try:
+                right_writer.release()
+            except Exception as exc:
+                release_errors.append(f"right writer: {exc}")
+                logger.warning("Failed to release right VideoWriter", exc_info=True)
+        try:
+            zed.close()
+        except Exception:
+            logger.warning("Failed to close ZED camera", exc_info=True)
+        if not success:
+            _safe_unlink(left_mp4_path)
+            _safe_unlink(right_mp4_path)
+        if release_errors and sys.exc_info()[0] is None:
+            raise RuntimeError(
+                "Failed to finalize regenerated MP4 writers: " + "; ".join(release_errors)
+            )
+
+
+def export_classic_depth_npz(
+    svo2_path: str,
+    on_progress: Callable[[int, int], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+    camera_config: dict | None = None,
+) -> dict:
+    """Regenerate the legacy full-frame depth archive from an SVO2.
+
+    Writes ``{cam}_depth_full.npz`` in the pre-version-1 format expected by
+    external tooling (the student-export path): one float16 metres
+    ``frame_{idx:06d}.npy`` entry (``np.save`` bytes) for *every* frame,
+    ZIP_DEFLATED, with no ``meta.json``.  Written alongside -- never over --
+    the compact v1 ``{cam}_depth.npz`` stride archive.
+    """
+    import pyzed.sl as sl
+
+    path = Path(svo2_path)
+    session_dir = path.parent
+    cam_name = path.stem  # "on_axis" or "off_axis"
+    transform = get_camera_transform(camera_config, cam_name)
+
+    npz_path = session_dir / f"{cam_name}_depth_full.npz"
+
+    zed = sl.Camera()
+    init = sl.InitParameters()
+    init.set_from_svo_file(svo2_path)
+    init.svo_real_time_mode = False
+    init.depth_mode = sl.DEPTH_MODE.NEURAL
+    init.coordinate_units = sl.UNIT.METER
+
+    status = zed.open(init)
+    if status != sl.ERROR_CODE.SUCCESS:
+        raise RuntimeError(f"Failed to open SVO2 '{svo2_path}': {status}")
+
+    total_frames = max(zed.get_svo_number_of_frames(), 0)
+
+    depth_zip = None
+    success = False
+    try:
+        depth_zip = zipfile.ZipFile(
+            npz_path,
+            mode="w",
+            compression=zipfile.ZIP_DEFLATED,
+            allowZip64=True,
+        )
+
+        depth = sl.Mat()
+        runtime = sl.RuntimeParameters()
+        depth_measure, _ = _resolve_depth_measure(sl, transform, cam_name)
+
+        frame_idx = 0
+        while zed.grab(runtime) == sl.ERROR_CODE.SUCCESS:
+            if should_cancel and should_cancel():
+                raise ExportCancelledError(
+                    f"Regeneration cancelled for session file '{svo2_path}'"
+                )
+
+            zed.retrieve_measure(depth, depth_measure)
+            depth_arr = apply_transforms(
+                depth.get_data().copy().astype(np.float32),
+                transform,
+            )
+            _write_legacy_depth_frame(depth_zip, frame_idx, depth_arr)
+            frame_idx += 1
+
+            if frame_idx % 10 == 0 and on_progress:
+                on_progress(frame_idx, total_frames)
+
+        if on_progress:
+            on_progress(frame_idx, max(total_frames, frame_idx, 1))
+
+        depth_zip.close()
+        depth_zip = None
+
+        logger.info(
+            "Regenerated legacy depth archive for %s: %d frames → %s",
+            svo2_path,
+            frame_idx,
+            npz_path,
+        )
+        success = True
+        return {"npz_path": str(npz_path), "frame_count": frame_idx}
+    finally:
+        if depth_zip is not None:
+            try:
+                depth_zip.close()
+            except Exception:
+                logger.warning("Failed to close legacy depth archive", exc_info=True)
+        try:
+            zed.close()
+        except Exception:
+            logger.warning("Failed to close ZED camera", exc_info=True)
+        if not success:
+            _safe_unlink(npz_path)
+
+
+def _resolve_depth_measure(sl, transform: dict, cam_name: str):
+    """Pick the depth measure matching the exported left eye (see swap_eyes)."""
+    use_right_depth = bool(transform["swap_eyes"]) and hasattr(sl.MEASURE, "DEPTH_RIGHT")
+    if transform["swap_eyes"] and not use_right_depth:
+        logger.warning(
+            "swap_eyes enabled for %s but DEPTH_RIGHT is unavailable; using left-eye depth",
+            cam_name,
+        )
+    return (sl.MEASURE.DEPTH_RIGHT if use_right_depth else sl.MEASURE.DEPTH), use_right_depth
+
+
+def _write_legacy_depth_frame(
+    depth_zip: zipfile.ZipFile, frame_idx: int, depth_arr: np.ndarray
+) -> None:
+    """Append one legacy-format depth frame: float16 metres ``np.save`` bytes."""
+    buffer = io.BytesIO()
+    np.save(buffer, depth_arr.astype(np.float16), allow_pickle=False)
+    depth_zip.writestr(f"frame_{frame_idx:06d}.npy", buffer.getvalue())
 
 
 def _extract_sample_frames(

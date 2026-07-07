@@ -28,6 +28,7 @@ QUEUE_KEY = "export_jobs"
 PROCESSING_KEY = f"{QUEUE_KEY}:processing"
 
 EXPORT_CANCEL_KEY_PREFIX = "export_cancel:"
+REGENERATE_ACTIVE_KEY_PREFIX = "regenerate_active:"
 
 _shutdown = False
 _progress_lock = threading.Lock()
@@ -103,6 +104,11 @@ def _process_export_job(redis_client: redis.Redis, raw: str) -> None:
     except (json.JSONDecodeError, KeyError, TypeError) as exc:
         logger.error("Malformed export job message, skipping: %s (raw=%r)", exc, raw[:200] if raw else raw)
         return
+
+    if job.get("mode") == "regenerate":
+        _process_regenerate_job(redis_client, job, session_id)
+        return
+
     logger.info("Received export job for session %s", session_id)
 
     try:
@@ -292,6 +298,142 @@ def _process_export_job(redis_client: redis.Redis, raw: str) -> None:
                 traceback.format_exc(),
             )
         clear_progress(redis_client, session_id)
+
+
+def _process_regenerate_job(redis_client: redis.Redis, job: dict, session_id: str) -> None:
+    """Regenerate a cleaned-up export artifact from the stored SVO2 recordings.
+
+    Regenerate jobs never touch ``session.status`` -- they produce side
+    artifacts (``classic_npz``: legacy full-frame float16 depth archive at
+    ``{cam}_depth_full.npz``; ``full_mp4``: full-res left/right MP4s) of an
+    already-graded session.  Failures are logged and surfaced through the
+    progress hash before it expires.
+    """
+    artifact = job.get("artifact")
+    regen_key = f"{REGENERATE_ACTIVE_KEY_PREFIX}{session_id}"
+    cancel_key = f"{EXPORT_CANCEL_KEY_PREFIX}{session_id}"
+    logger.info("Received regenerate job (%s) for session %s", artifact, session_id)
+
+    try:
+        from app.exporter import (
+            ExportCancelledError,
+            export_classic_depth_npz,
+            export_full_mp4,
+        )
+
+        if artifact == "classic_npz":
+            export_fn = export_classic_depth_npz
+        elif artifact == "full_mp4":
+            export_fn = export_full_mp4
+        else:
+            raise ValueError(f"Unknown regenerate artifact {artifact!r}")
+
+        camera_config = resolve_camera_config(job)
+        cam_keys = [k for k in ("on_axis_path", "off_axis_path") if job.get(k) and Path(job[k]).exists()]
+        cam_total = len(cam_keys)
+        if cam_total == 0:
+            raise FileNotFoundError(
+                f"Session {session_id} has no SVO2 recordings to regenerate from"
+            )
+
+        cancel_event = threading.Event()
+
+        def _should_cancel() -> bool:
+            return cancel_event.is_set() or bool(redis_client.exists(cancel_key))
+
+        def _regenerate_camera(cam_idx: int, key: str) -> str:
+            svo_path = job[key]
+            cam_label = key.replace("_path", "")
+            stage_key = f"regenerate_{cam_label}"
+            logger.info("Regenerating %s from %s: %s", artifact, key, svo_path)
+            _publish_progress(
+                redis_client,
+                session_id,
+                stage=stage_key,
+                current=0,
+                total=1,
+                detail=f"Opening {cam_label.replace('_', '-')} camera recording ({cam_idx + 1}/{cam_total})",
+            )
+
+            def on_regen_progress(frame: int, total: int, _ci=cam_idx, _ct=cam_total, _cl=cam_label) -> None:
+                _publish_progress(
+                    redis_client,
+                    session_id,
+                    stage=f"regenerate_{_cl}",
+                    current=frame,
+                    total=max(total, frame, 1),
+                    detail=f"Regenerating {artifact} for {_cl.replace('_', '-')} camera ({_ci + 1}/{_ct})",
+                )
+
+            result = export_fn(
+                svo_path,
+                on_progress=on_regen_progress,
+                should_cancel=_should_cancel,
+                camera_config=camera_config,
+            )
+            _publish_progress(
+                redis_client,
+                session_id,
+                stage=stage_key,
+                current=max(result["frame_count"], 1),
+                total=max(result["frame_count"], 1),
+                detail=f"Finalized {cam_label.replace('_', '-')} {artifact}",
+            )
+            logger.info(
+                "  Regenerated %s (%d frames) for %s", artifact, result["frame_count"], cam_label
+            )
+            return cam_label
+
+        first_error: Exception | None = None
+        with ThreadPoolExecutor(max_workers=cam_total, thread_name_prefix="regenerate") as executor:
+            futures = [
+                executor.submit(_regenerate_camera, cam_idx, key)
+                for cam_idx, key in enumerate(cam_keys)
+            ]
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except Exception as exc:
+                    cancel_event.set()
+                    if first_error is None:
+                        first_error = exc
+
+        if first_error is not None:
+            raise first_error
+
+        _publish_progress(redis_client, session_id, stage="complete", current=1, total=1)
+        redis_client.delete(cancel_key)
+        clear_progress(redis_client, session_id)
+        logger.info("Session %s: regeneration of %s complete", session_id, artifact)
+
+    except ExportCancelledError as exc:
+        redis_client.delete(cancel_key)
+        clear_progress(redis_client, session_id)
+        logger.info("Session %s regeneration cancelled: %s", session_id, exc)
+
+    except Exception:
+        tb = traceback.format_exc()
+        logger.error("Session %s regeneration of %s FAILED:\n%s", session_id, artifact, tb)
+        # Session status is left untouched; surface the failure via the
+        # progress hash (readable until clear_progress's grace TTL expires).
+        try:
+            _publish_progress(
+                redis_client,
+                session_id,
+                stage="failed",
+                current=1,
+                total=1,
+                detail=f"Regeneration of {artifact} failed; see grader logs",
+            )
+        except Exception:
+            logger.warning("Could not publish regenerate failure for %s", session_id, exc_info=True)
+        clear_progress(redis_client, session_id)
+
+    finally:
+        try:
+            redis_client.delete(regen_key)
+        except Exception:
+            logger.warning("Failed to clear regenerate marker for %s", session_id, exc_info=True)
 
 
 if __name__ == "__main__":

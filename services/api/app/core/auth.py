@@ -75,6 +75,20 @@ async def get_current_user(
     return await _resolve_user(credentials.credentials, db)
 
 
+async def get_current_user_optional(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_optional),
+    db: AsyncSession = Depends(get_db),
+) -> Optional[User]:
+    """Resolve the user when a Bearer token is present, or return None.
+
+    For endpoints that also accept short-lived signed download URLs; the
+    handler falls back to signature verification when this returns None.
+    """
+    if credentials is None:
+        return None
+    return await _resolve_user(credentials.credentials, db)
+
+
 async def get_current_user_or_token(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_optional),
     token: Optional[str] = Query(None),
