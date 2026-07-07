@@ -153,16 +153,18 @@ pip install \
 
 # ---------------------------------------------------------------------------
 # Install SAM2, SAM3, and CoTracker
+# Pinned to upstream HEAD as of 2026-07-07 (keep in sync with
+# services/grader/requirements.grader.txt).
 # ---------------------------------------------------------------------------
 
 info "Installing SAM2 (facebook/sam2)"
-pip install "sam-2 @ git+https://github.com/facebookresearch/sam2.git"
+pip install "sam-2 @ git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4"
 
 info "Installing SAM3 (facebook/sam3)"
-pip install "sam3 @ git+https://github.com/facebookresearch/sam3.git"
+pip install "sam3 @ git+https://github.com/facebookresearch/sam3.git@5dd401d1c5c1d5c3eedff06d41b77af824517619"
 
 info "Installing CoTracker (facebook/co-tracker)"
-pip install "git+https://github.com/facebookresearch/co-tracker.git"
+pip install "git+https://github.com/facebookresearch/co-tracker.git@82e02e8029753ad4ef13cf06be7f4fc5facdda4d"
 
 # ---------------------------------------------------------------------------
 # Download models (optional)

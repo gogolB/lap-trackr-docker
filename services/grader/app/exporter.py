@@ -11,6 +11,7 @@ import json
 import logging
 import subprocess
 import sys
+import threading
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -531,6 +532,18 @@ class _GStreamerNvencWriter(_FrameWriter):
             stderr=subprocess.PIPE,
             bufsize=0,
         )
+        # Drain stderr continuously so a chatty pipeline can't fill the pipe
+        # buffer and deadlock wait() in release(). Output stays available for
+        # failure diagnostics via _read_stderr().
+        self._stderr_chunks: list[bytes] = []
+        self._stderr_thread: threading.Thread | None = None
+        if self._process.stderr is not None:
+            self._stderr_thread = threading.Thread(
+                target=self._drain_stderr,
+                name=f"gst-stderr-{path.name}",
+                daemon=True,
+            )
+            self._stderr_thread.start()
         if self._process.stdin is None:
             self._terminate()
             raise RuntimeError("Failed to open stdin for gst-launch pipeline")
@@ -570,15 +583,21 @@ class _GStreamerNvencWriter(_FrameWriter):
     def _failure_message(self, message: str) -> str:
         return f"{message} for {self._path}: {self._read_stderr() or 'no stderr output'}"
 
-    def _read_stderr(self) -> str:
-        if self._process.stderr is None:
-            return ""
+    def _drain_stderr(self) -> None:
         try:
-            return self._process.stderr.read().decode("utf-8", "replace").strip()
+            for chunk in iter(lambda: self._process.stderr.read(4096), b""):
+                self._stderr_chunks.append(chunk)
         except Exception:
-            return ""
+            pass
+
+    def _read_stderr(self) -> str:
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=5)
+        return b"".join(self._stderr_chunks).decode("utf-8", "replace").strip()
 
     def _close_stderr(self) -> None:
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=5)
         if self._process.stderr is not None and not self._process.stderr.closed:
             self._process.stderr.close()
 
