@@ -3,11 +3,12 @@ from typing import Any
 
 import httpx
 import redis.asyncio as aioredis
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from sqlalchemy import text
 
 from app.core.config import settings
 from app.core.database import async_session
+from app.core.redis import get_redis
 
 router = APIRouter(prefix="/health", tags=["health"])
 
@@ -25,15 +26,13 @@ async def _check_db() -> dict[str, Any]:
         return {"status": "error", "error": str(e)}
 
 
-async def _check_redis() -> dict[str, Any]:
+async def _check_redis(r: aioredis.Redis) -> dict[str, Any]:
     """Ping Redis and report memory usage."""
     start = time.monotonic()
     try:
-        r = aioredis.from_url(settings.REDIS_URL)
         await r.ping()
         info = await r.info("memory")
         latency_ms = round((time.monotonic() - start) * 1000, 1)
-        await r.aclose()
         return {
             "status": "ok",
             "latency_ms": latency_ms,
@@ -57,26 +56,24 @@ async def _check_camera() -> dict[str, Any]:
         return {"status": "error", "error": str(e)}
 
 
-async def _check_grader() -> dict[str, Any]:
+async def _check_grader(r: aioredis.Redis) -> dict[str, Any]:
     """Check if the grader is alive by looking at Redis queue length."""
     try:
-        r = aioredis.from_url(settings.REDIS_URL)
         queue_len = await r.llen("grading_jobs")
-        await r.aclose()
         return {"status": "ok", "pending_jobs": queue_len}
     except Exception as e:
         return {"status": "error", "error": str(e)}
 
 
 @router.get("/system")
-async def system_health() -> dict[str, Any]:
+async def system_health(r: aioredis.Redis = Depends(get_redis)) -> dict[str, Any]:
     """Aggregate health of all services."""
     import asyncio
 
     db_task = asyncio.create_task(_check_db())
-    redis_task = asyncio.create_task(_check_redis())
+    redis_task = asyncio.create_task(_check_redis(r))
     camera_task = asyncio.create_task(_check_camera())
-    grader_task = asyncio.create_task(_check_grader())
+    grader_task = asyncio.create_task(_check_grader(r))
 
     db, redis_info, camera, grader = await asyncio.gather(
         db_task, redis_task, camera_task, grader_task

@@ -20,6 +20,7 @@ from sqlalchemy.orm import selectinload
 from app.core.auth import get_current_user, get_current_user_or_token
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.redis import get_redis
 from app.models.models import CameraConfig, Session, SessionStatus, User
 from app.routers import camera_config
 from app.schemas.schemas import SessionDetailOut, SessionOut, SessionStartRequest
@@ -281,6 +282,7 @@ async def stop_session(
     session_id: UUID,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    r: redis.Redis = Depends(get_redis),
 ):
     result = await db.execute(
         select(Session).where(
@@ -308,21 +310,21 @@ async def stop_session(
             detail="Failed to contact camera service to stop recording",
         )
 
-    session.stopped_at = datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc)
+    session.stopped_at = now
+    session.job_started_at = now
+    session.status = SessionStatus.exporting
+    await db.commit()
 
     # Queue export job (SVO2 → MP4 + NPZ)
     export_job = _build_export_job(session, SessionStatus.awaiting_init)
-    r = redis.from_url(settings.REDIS_URL)
     try:
         await r.lpush("export_jobs", export_job)
-        session.status = SessionStatus.exporting
     except Exception:
         logger.warning("Failed to enqueue export job, setting status to export_failed")
         session.status = SessionStatus.export_failed
-    finally:
-        await r.aclose()
+        await db.commit()
 
-    await db.commit()
     await db.refresh(session)
     return session
 
@@ -354,7 +356,7 @@ async def delete_session(
     if session.on_axis_path:
         session_dir = str(Path(session.on_axis_path).parent)
         if Path(session_dir).exists():
-            shutil.rmtree(session_dir, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, session_dir, ignore_errors=True)
 
     await db.delete(session)
     await db.commit()
@@ -365,6 +367,7 @@ async def grade_session(
     session_id: UUID,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    r: redis.Redis = Depends(get_redis),
 ):
     result = await db.execute(
         select(Session).where(
@@ -387,20 +390,22 @@ async def grade_session(
 
     job_payload = _build_grading_job(session)
 
-    r = redis.from_url(settings.REDIS_URL, decode_responses=True)
+    session.status = SessionStatus.grading
+    session.job_started_at = datetime.now(timezone.utc)
+    await db.commit()
+
     try:
         await r.delete(f"{JOB_PROGRESS_KEY_PREFIX}{session.id}")
         await r.lpush("grading_jobs", job_payload)
     except Exception:
+        logger.warning("Failed to enqueue grading job, setting status to failed")
+        session.status = SessionStatus.failed
+        await db.commit()
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Failed to enqueue grading job",
         )
-    finally:
-        await r.aclose()
 
-    session.status = SessionStatus.grading
-    await db.commit()
     await db.refresh(session)
     return session
 
@@ -410,6 +415,7 @@ async def re_export_session(
     session_id: UUID,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    r: redis.Redis = Depends(get_redis),
 ):
     """Re-queue export for an existing session, cancelling an active export if needed."""
     result = await db.execute(
@@ -433,33 +439,35 @@ async def re_export_session(
             detail="Session does not have any recorded camera files",
         )
 
-    r = redis.from_url(settings.REDIS_URL, decode_responses=True)
+    was_exporting = session.status == SessionStatus.exporting
+    export_job = _build_export_job(
+        session,
+        post_export_status=SessionStatus.awaiting_init,
+        reset_tip_init=True,
+    )
+
+    session.status = SessionStatus.exporting
+    session.job_started_at = datetime.now(timezone.utc)
+    await db.commit()
+
     try:
         progress_key = f"{JOB_PROGRESS_KEY_PREFIX}{session.id}"
         cancel_key = f"{EXPORT_CANCEL_KEY_PREFIX}{session.id}"
-        if session.status == SessionStatus.exporting:
+        if was_exporting:
             await r.set(cancel_key, "1", ex=3600)
         else:
             await r.delete(cancel_key)
         await r.delete(progress_key)
-        await r.lpush(
-            "export_jobs",
-            _build_export_job(
-                session,
-                post_export_status=SessionStatus.awaiting_init,
-                reset_tip_init=True,
-            ),
-        )
-        session.status = SessionStatus.exporting
+        await r.lpush("export_jobs", export_job)
     except Exception:
+        logger.warning("Failed to enqueue export job, setting status to export_failed")
+        session.status = SessionStatus.export_failed
+        await db.commit()
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Failed to enqueue export job",
         )
-    finally:
-        await r.aclose()
 
-    await db.commit()
     await db.refresh(session)
     return session
 
@@ -469,6 +477,7 @@ async def retry_session(
     session_id: UUID,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    r: redis.Redis = Depends(get_redis),
 ):
     """Retry a failed or export_failed session by re-queuing the appropriate job."""
     result = await db.execute(
@@ -487,36 +496,40 @@ async def retry_session(
             detail=f"Only failed or export_failed sessions can be retried (current status: {session.status.value})",
         )
 
-    r = redis.from_url(settings.REDIS_URL, decode_responses=True)
+    original_status = session.status
+    if original_status == SessionStatus.export_failed:
+        session_dir = _session_dir(session)
+        reset_tip_init = bool(
+            session_dir and (session_dir / "tip_init.json").exists()
+        )
+        job_queue = "export_jobs"
+        job_payload = _build_export_job(
+            session,
+            post_export_status=SessionStatus.awaiting_init,
+            reset_tip_init=reset_tip_init,
+        )
+        session.status = SessionStatus.exporting
+    else:
+        job_queue = "grading_jobs"
+        job_payload = _build_grading_job(session)
+        session.status = SessionStatus.grading
+    session.job_started_at = datetime.now(timezone.utc)
+    await db.commit()
+
     try:
         await r.delete(f"{JOB_PROGRESS_KEY_PREFIX}{session.id}")
-        if session.status == SessionStatus.export_failed:
+        if original_status == SessionStatus.export_failed:
             await r.delete(f"{EXPORT_CANCEL_KEY_PREFIX}{session.id}")
-            session_dir = _session_dir(session)
-            reset_tip_init = bool(
-                session_dir and (session_dir / "tip_init.json").exists()
-            )
-            await r.lpush(
-                "export_jobs",
-                _build_export_job(
-                    session,
-                    post_export_status=SessionStatus.awaiting_init,
-                    reset_tip_init=reset_tip_init,
-                ),
-            )
-            session.status = SessionStatus.exporting
-        else:
-            await r.lpush("grading_jobs", _build_grading_job(session))
-            session.status = SessionStatus.grading
+        await r.lpush(job_queue, job_payload)
     except Exception:
+        logger.warning("Failed to enqueue retry job, restoring status to %s", original_status.value)
+        session.status = original_status
+        await db.commit()
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Failed to enqueue retry job",
         )
-    finally:
-        await r.aclose()
 
-    await db.commit()
     await db.refresh(session)
     return session
 
@@ -526,6 +539,7 @@ async def get_session_progress(
     session_id: UUID,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    r: redis.Redis = Depends(get_redis),
 ):
     """Return live progress for an in-flight export or grading job."""
     result = await db.execute(
@@ -539,11 +553,7 @@ async def get_session_progress(
             status_code=status.HTTP_404_NOT_FOUND, detail="Session not found"
         )
 
-    r = redis.from_url(settings.REDIS_URL, decode_responses=True)
-    try:
-        data = await r.hgetall(f"job_progress:{session_id}")
-    finally:
-        await r.aclose()
+    data = await r.hgetall(f"{JOB_PROGRESS_KEY_PREFIX}{session_id}")
 
     if not data:
         return {

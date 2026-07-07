@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.auth import get_current_user
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.redis import get_redis
 from app.models.models import MLModel, ModelStatus, User
 from app.schemas.schemas import MLModelDownloadProgress, MLModelOut
 
@@ -34,17 +35,12 @@ MAX_UPLOAD_SIZE = 500 * 1024 * 1024  # 500 MB
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _get_redis() -> aioredis.Redis:
-    return aioredis.from_url(settings.REDIS_URL, decode_responses=True)
-
-
 def _progress_key(model_id: str) -> str:
     return f"model_download:{model_id}"
 
 
-async def _download_model(model_id: str, url: str, dest: str) -> None:
+async def _download_model(r: aioredis.Redis, model_id: str, url: str, dest: str) -> None:
     """Background task: stream-download a model file, updating Redis progress."""
-    r = _get_redis()
     key = _progress_key(model_id)
 
     from app.core.database import async_session  # local import to avoid cycles
@@ -103,9 +99,6 @@ async def _download_model(model_id: str, url: str, dest: str) -> None:
         })
         await r.expire(key, 300)
 
-    finally:
-        await r.aclose()
-
 
 # ---------------------------------------------------------------------------
 # Endpoints
@@ -123,8 +116,12 @@ async def download_model(
     model_id: uuid.UUID,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    r: aioredis.Redis = Depends(get_redis),
 ):
-    model = await db.get(MLModel, model_id)
+    result = await db.execute(
+        select(MLModel).where(MLModel.id == model_id).with_for_update()
+    )
+    model = result.scalar_one_or_none()
     if not model:
         raise HTTPException(404, "Model not found")
     if model.status not in (ModelStatus.available, ModelStatus.failed):
@@ -141,17 +138,19 @@ async def download_model(
     await db.commit()
     await db.refresh(model)
 
-    asyncio.create_task(_download_model(str(model.id), model.download_url, dest))
+    asyncio.create_task(_download_model(r, str(model.id), model.download_url, dest))
 
     return model
 
 
 @router.get("/{model_id}/progress", response_model=MLModelDownloadProgress)
-async def download_progress(model_id: uuid.UUID, current_user: User = Depends(get_current_user)):
-    r = _get_redis()
+async def download_progress(
+    model_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    r: aioredis.Redis = Depends(get_redis),
+):
     key = _progress_key(str(model_id))
     data = await r.hgetall(key)
-    await r.aclose()
 
     if not data:
         return MLModelDownloadProgress(
@@ -226,7 +225,7 @@ async def delete_model(
     # Delete file from disk
     if model.file_path and os.path.exists(model.file_path):
         parent = os.path.dirname(model.file_path)
-        shutil.rmtree(parent, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, parent, ignore_errors=True)
 
     if model.is_custom:
         # Remove custom models from DB entirely

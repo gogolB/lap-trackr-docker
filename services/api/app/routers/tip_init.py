@@ -49,12 +49,13 @@ async def get_tip_init(
     det_path = session_dir / "tip_detections.json"
     detections: dict = {}
     if det_path.exists():
-        detections = json.loads(det_path.read_text())
+        detections = json.loads(await asyncio.to_thread(det_path.read_text))
 
     # Find sample frame filenames
-    sample_frames = sorted(
-        f.name for f in session_dir.glob("*_sample_*.jpg")
+    sample_files = await asyncio.to_thread(
+        lambda: list(session_dir.glob("*_sample_*.jpg"))
     )
+    sample_frames = sorted(f.name for f in sample_files)
 
     return {
         "detections": detections,

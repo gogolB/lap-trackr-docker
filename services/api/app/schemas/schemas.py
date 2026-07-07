@@ -22,6 +22,7 @@ class UserLogin(BaseModel):
 class UserOut(BaseModel):
     id: UUID
     username: str
+    role: str = "trainee"
     created_at: datetime
 
     model_config = {"from_attributes": True}
