@@ -13,6 +13,7 @@ class Config:
     CAMERA_HOST: str = os.environ.get("CAMERA_HOST", "0.0.0.0")
     CAMERA_PORT: int = int(os.environ.get("CAMERA_PORT", "8001"))
     ZED_OPEN_RETRY_INTERVAL_S: float = float(os.environ.get("ZED_OPEN_RETRY_INTERVAL_S", "5.0"))
+    MIN_FREE_DISK_GB: float = float(os.environ.get("MIN_FREE_DISK_GB", "20"))
     CAMERA_TARGET_FPS_DEFAULT: int = int(os.environ.get("CAMERA_TARGET_FPS_DEFAULT", "60"))
     WHITEBALANCE_TEMPERATURE_DEFAULT: int = int(os.environ.get("WHITEBALANCE_TEMPERATURE_DEFAULT", "4600"))
 

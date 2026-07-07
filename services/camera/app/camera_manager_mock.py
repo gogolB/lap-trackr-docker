@@ -6,13 +6,20 @@ can run on any machine (macOS, Linux x86) without the ZED SDK.
 
 from __future__ import annotations
 
+import glob
 import os
+import shutil
 import time
 
 import cv2
 import numpy as np
 
 from app.config import config
+
+# Sentinel file written to the session dir while a recording is active.
+# Mirrors app.camera_manager.RECORDING_LOCK_FILENAME (not imported so this
+# module keeps working without the ZED SDK installed).
+RECORDING_LOCK_FILENAME = ".recording_lock"
 
 
 class MockCameraManager:
@@ -36,6 +43,11 @@ class MockCameraManager:
             "on_axis": getattr(config, "WHITEBALANCE_TEMPERATURE_DEFAULT", 4600),
             "off_axis": getattr(config, "WHITEBALANCE_TEMPERATURE_DEFAULT", 4600),
         }
+
+        # Recording crash-safety state (mirrors CameraManager)
+        self._active_session_dir: str | None = None
+        self._recording_error: str | None = None
+        self.corrupted_recordings: list[str] = []
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -78,6 +90,10 @@ class MockCameraManager:
             raise RuntimeError("No cameras are open")
 
         os.makedirs(session_dir, exist_ok=True)
+        self._check_free_disk(session_dir)
+        self._recording_error = None
+        self._write_recording_lock(session_dir)
+
         paths: dict[str, str] = {}
         for name in self.cameras:
             svo_path = os.path.join(session_dir, f"{name}.svo2")
@@ -91,6 +107,57 @@ class MockCameraManager:
 
     def stop_recording(self) -> None:
         self.recording = False
+        self._remove_recording_lock()
+
+    def scan_for_orphaned_recordings(self) -> list[str]:
+        """Find ``.recording_lock`` sentinels left behind by a crashed recording.
+
+        Mirrors CameraManager.scan_for_orphaned_recordings so the crash-safety
+        flow can be exercised in dev/mock mode.
+        """
+        corrupted: set[str] = set()
+        for depth in range(4):
+            pattern = os.path.join(
+                config.DATA_DIR, *(["*"] * depth), RECORDING_LOCK_FILENAME
+            )
+            for lock_path in glob.glob(pattern):
+                corrupted.add(os.path.dirname(lock_path))
+        for session_dir in sorted(corrupted):
+            print(
+                f"[mock_camera] ERROR: orphaned recording lock in "
+                f"{session_dir} -- a previous recording did not stop cleanly, "
+                f"SVO2 files there are likely corrupted"
+            )
+        self.corrupted_recordings = sorted(corrupted)
+        return self.corrupted_recordings
+
+    def _check_free_disk(self, session_dir: str) -> None:
+        """Refuse to record when the session dir filesystem is nearly full."""
+        free_gb = shutil.disk_usage(session_dir).free / (1024 ** 3)
+        if free_gb < config.MIN_FREE_DISK_GB:
+            raise RuntimeError(
+                f"Refusing to start recording: only {free_gb:.1f} GB free on "
+                f"{session_dir}, minimum is {config.MIN_FREE_DISK_GB:g} GB "
+                f"(set MIN_FREE_DISK_GB to change)"
+            )
+
+    def _write_recording_lock(self, session_dir: str) -> None:
+        lock_path = os.path.join(session_dir, RECORDING_LOCK_FILENAME)
+        with open(lock_path, "w") as f:
+            f.write(f"started={time.time()}\n")
+        self._active_session_dir = session_dir
+
+    def _remove_recording_lock(self) -> None:
+        if self._active_session_dir is None:
+            return
+        lock_path = os.path.join(self._active_session_dir, RECORDING_LOCK_FILENAME)
+        try:
+            os.remove(lock_path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print(f"[mock_camera] Warning: could not remove {lock_path}: {exc}")
+        self._active_session_dir = None
 
     # ------------------------------------------------------------------
     # Configuration
@@ -240,5 +307,7 @@ class MockCameraManager:
             }
         return {
             "recording": self.recording,
+            "recording_error": self._recording_error,
+            "corrupted_recordings": list(self.corrupted_recordings),
             "cameras": cameras_info,
         }

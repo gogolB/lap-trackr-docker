@@ -2,6 +2,8 @@ services:
   db:
     image: postgres:15-bookworm
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
@@ -19,6 +21,8 @@ services:
   redis:
     image: redis:7-bookworm
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - /data/redis:/data
     healthcheck:
@@ -34,6 +38,8 @@ services:
       context: ./services/api
       dockerfile: Dockerfile
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       DATABASE_URL: ${DATABASE_URL}
       JWT_SECRET: ${JWT_SECRET}
@@ -65,15 +71,32 @@ services:
       context: ./services/camera
       dockerfile: Dockerfile
     restart: unless-stopped
+    # privileged is retained because nvargus/MIPI capture on Jetson needs
+    # ioctls on /dev/nvhost-*/nvmap and Argus socket access that the explicit
+    # device list below does not cover on its own.
     privileged: true
     runtime: nvidia
-    ipc: host
+    security_opt:
+      - no-new-privileges:true
+    # Give the SIGTERM handler time to flush SVO2 recordings on shutdown.
+    stop_grace_period: 30s
+    devices:
+      # ZED X GMSL sensor nodes (two stereo cameras -> up to 8 V4L2 nodes)
+      - /dev/video0:/dev/video0
+      - /dev/video1:/dev/video1
+      - /dev/video2:/dev/video2
+      - /dev/video3:/dev/video3
+      - /dev/video4:/dev/video4
+      - /dev/video5:/dev/video5
+      - /dev/video6:/dev/video6
+      - /dev/video7:/dev/video7
     environment:
       ZED_SERIAL_ON_AXIS: ${ZED_SERIAL_ON_AXIS}
       ZED_SERIAL_OFF_AXIS: ${ZED_SERIAL_OFF_AXIS}
       DATA_DIR: ${DATA_DIR}
       CAMERA_HOST: ${CAMERA_HOST}
       CAMERA_PORT: ${CAMERA_PORT}
+      MIN_FREE_DISK_GB: ${MIN_FREE_DISK_GB:-20}
       CHARUCO_ROWS: ${CHARUCO_ROWS:-14}
       CHARUCO_COLS: ${CHARUCO_COLS:-9}
       CHARUCO_SQUARE_SIZE_MM: ${CHARUCO_SQUARE_SIZE_MM:-20.0}
@@ -82,8 +105,8 @@ services:
       CALIBRATION_DIR: ${CALIBRATION_DIR:-/data/calibration}
     volumes:
       - /data:/data
+      # /tmp carries the nvargus socket (/tmp/argus_socket) and ZED X daemon IPC.
       - /tmp:/tmp
-      - /dev:/dev
       - /var/nvidia/nvcam/settings:/var/nvidia/nvcam/settings
       - /usr/lib/aarch64-linux-gnu/tegra:/usr/lib/aarch64-linux-gnu/tegra
       - /usr/local/zed:/usr/local/zed
@@ -102,6 +125,8 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     runtime: nvidia
+    security_opt:
+      - no-new-privileges:true
     environment:
       REDIS_URL: ${REDIS_URL}
       DATABASE_URL: ${DATABASE_URL}
@@ -109,6 +134,13 @@ services:
       MODELS_DIR: ${MODELS_DIR:-/data/models}
     volumes:
       - /data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import os, redis; redis.Redis.from_url(os.environ['REDIS_URL'], socket_connect_timeout=3, socket_timeout=3).ping()\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      # Generous: the grader loads SAM2/CoTracker models slowly at startup.
+      start_period: 120s
     depends_on:
       redis:
         condition: service_healthy
@@ -124,6 +156,8 @@ services:
     command: ["python3", "-m", "app.export_worker"]
     restart: unless-stopped
     runtime: nvidia
+    security_opt:
+      - no-new-privileges:true
     devices:
       - /dev/nvhost-msenc:/dev/nvhost-msenc
       - /dev/nvhost-nvdec:/dev/nvhost-nvdec
@@ -134,6 +168,12 @@ services:
     volumes:
       - /data:/data
       - /usr/local/zed:/usr/local/zed
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import os, redis; redis.Redis.from_url(os.environ['REDIS_URL'], socket_connect_timeout=3, socket_timeout=3).ping()\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     depends_on:
       redis:
         condition: service_healthy
@@ -146,6 +186,8 @@ services:
     build:
       context: ./services/frontend
       dockerfile: Dockerfile
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - frontend_dist:/app/dist
     networks:
@@ -154,6 +196,8 @@ services:
   nginx:
     image: nginx:1.25-bookworm
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "80:80"
       - "8081:8081"

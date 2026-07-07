@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import signal
 import time
 from contextlib import asynccontextmanager
 from typing import Optional
@@ -44,9 +45,45 @@ def _get_calibrator(camera_name: str) -> ChArUcoCalibrator:
     return _calibrators[camera_name]
 
 
+def _install_sigterm_flush() -> None:
+    """Chain an immediate recording flush onto uvicorn's SIGTERM handling.
+
+    Uvicorn's own SIGTERM handler triggers a graceful shutdown, which
+    eventually runs the lifespan shutdown (``manager.close()`` ->
+    ``stop_recording()``). However, graceful shutdown waits for in-flight
+    requests -- and the MJPEG /stream responses never end -- so the SVO2
+    flush could be delayed until Docker's SIGKILL, corrupting the files.
+    This handler flushes the encoders *immediately* on SIGTERM, then defers
+    to uvicorn's handler for the normal shutdown sequence.
+    """
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def _handler(signum, frame):
+        if manager.recording:
+            print("[camera] SIGTERM received while recording -- flushing SVO2 files")
+            try:
+                manager.stop_recording()
+            except Exception as exc:
+                print(f"[camera] ERROR: failed to stop recording on SIGTERM: {exc}")
+        if callable(previous):
+            previous(signum, frame)
+
+    try:
+        # Uvicorn installs its handlers before running the lifespan startup,
+        # so registering here chains ours in front of uvicorn's.
+        signal.signal(signal.SIGTERM, _handler)
+    except ValueError:
+        # Not in the main thread (e.g. under a test runner); rely on the
+        # lifespan shutdown alone.
+        print("[camera] WARNING: could not install SIGTERM flush handler")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Detect recordings orphaned by a crash/OOM-kill before this start.
+    manager.scan_for_orphaned_recordings()
     manager.open_cameras()
+    _install_sigterm_flush()
     yield
     manager.close()
 
