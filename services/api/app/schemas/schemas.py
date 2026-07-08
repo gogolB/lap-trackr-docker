@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel
@@ -49,8 +49,35 @@ class GradingResultOut(BaseModel):
     completed_at: datetime | None = None
     error: str | None = None
     warnings: list[str] | None = None
+    grading_mode: str | None = None
 
     model_config = {"from_attributes": True}
+
+
+# ── Internal (dispatcher) ────────────────────────────────────────────
+
+
+GradingMode = Literal["cloud_full", "local_degraded"]
+
+
+class DispatchResultsIn(BaseModel):
+    """Results payload POSTed by the cloud grading dispatcher.
+
+    Mirrors the dict the local grader passes to ``save_results``: a metrics
+    dict, the full per-frame pose/trajectory list, and pipeline warnings.
+    """
+
+    metrics: dict[str, Any] = {}
+    poses: list[Any] = []
+    warnings: list[str] = []
+    grading_mode: GradingMode
+
+
+class DispatchFailureIn(BaseModel):
+    """Failure payload POSTed by the cloud grading dispatcher."""
+
+    error: str
+    grading_mode: GradingMode
 
 
 # ── Sessions ─────────────────────────────────────────────────────────

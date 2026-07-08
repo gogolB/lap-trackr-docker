@@ -1,8 +1,9 @@
+import hmac
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from uuid import UUID
 
-from fastapi import Depends, HTTPException, Query, status
+from fastapi import Depends, Header, HTTPException, Query, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
@@ -87,6 +88,32 @@ async def get_current_user_optional(
     if credentials is None:
         return None
     return await _resolve_user(credentials.credentials, db)
+
+
+async def require_dispatch_token(
+    x_dispatch_token: str = Header(default=""),
+) -> None:
+    """Service-to-service auth for the cloud grading dispatcher.
+
+    Compares the ``X-Dispatch-Token`` header against ``DISPATCH_TOKEN`` using a
+    constant-time check. This is deliberately separate from user JWT auth: the
+    /internal/* endpoints must never accept user tokens.
+    """
+    if not settings.DISPATCH_TOKEN:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Results ingest is disabled: DISPATCH_TOKEN is not configured "
+                "on the API service"
+            ),
+        )
+    if not hmac.compare_digest(
+        x_dispatch_token.encode(), settings.DISPATCH_TOKEN.encode()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid dispatch token",
+        )
 
 
 async def get_current_user_or_token(

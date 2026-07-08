@@ -16,7 +16,7 @@ from app.core.database import async_session, engine
 from app.core.redis import create_redis_client
 from app.model_registry import MODEL_CATALOG
 from app.models.models import Base, MLModel, ModelStatus, Session, SessionStatus
-from app.routers import auth, calibration, camera_config, health, models, results, sessions, system, tip_init
+from app.routers import auth, calibration, camera_config, health, internal, models, results, sessions, system, tip_init
 
 logger = logging.getLogger("api.startup")
 
@@ -368,6 +368,7 @@ app.include_router(models.router)
 app.include_router(calibration.router)
 app.include_router(camera_config.router)
 app.include_router(tip_init.router)
+app.include_router(internal.router)
 app.include_router(health.router)
 app.include_router(system.router)
 

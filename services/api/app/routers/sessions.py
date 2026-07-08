@@ -214,6 +214,11 @@ def _serialize_camera_config(config: CameraConfig | None) -> dict:
     }
 
 
+def _grading_queue() -> str:
+    """Grading jobs go to the cloud dispatcher's queue when CLOUD_GRADING is on."""
+    return "cloud_grading_jobs" if settings.CLOUD_GRADING else "grading_jobs"
+
+
 def _build_grading_job(session: Session) -> str:
     calibration_path = None
     stereo_calibration_path = None
@@ -543,7 +548,7 @@ async def grade_session(
 
     try:
         await r.delete(f"{JOB_PROGRESS_KEY_PREFIX}{session.id}")
-        await r.lpush("grading_jobs", job_payload)
+        await r.lpush(_grading_queue(), job_payload)
     except Exception:
         logger.warning("Failed to enqueue grading job, setting status to failed")
         session.status = SessionStatus.failed
@@ -659,7 +664,7 @@ async def retry_session(
         )
         session.status = SessionStatus.exporting
     else:
-        job_queue = "grading_jobs"
+        job_queue = _grading_queue()
         job_payload = _build_grading_job(session)
         session.status = SessionStatus.grading
     session.job_started_at = datetime.now(timezone.utc)

@@ -12,6 +12,14 @@ class Settings(BaseSettings):
     CALIBRATION_DIR: str = "/data/calibration"
     CAMERA_SERVICE_URL: str = "http://camera:8001"
     CORS_ORIGINS: str = "*"
+    # Shared secret for the cloud grading dispatcher (service-to-service auth
+    # on the /internal/* results-ingest endpoints). No default: ingest is
+    # disabled (503) until this is set.
+    DISPATCH_TOKEN: str | None = None
+    # Route grading jobs to the cloud dispatcher (`cloud_grading_jobs` queue)
+    # instead of the local grader (`grading_jobs`). Off by default so nothing
+    # changes until the dispatcher is configured and enabled.
+    CLOUD_GRADING: bool = False
     # Public path prefix nginx serves the API under; used when building
     # browser-facing signed download URLs.
     PUBLIC_API_PREFIX: str = "/api"

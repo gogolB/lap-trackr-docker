@@ -50,6 +50,8 @@ services:
       MODELS_DIR: ${MODELS_DIR:-/data/models}
       CALIBRATION_DIR: ${CALIBRATION_DIR:-/data/calibration}
       CAMERA_SERVICE_URL: http://camera:8001
+      DISPATCH_TOKEN: ${DISPATCH_TOKEN:-}
+      CLOUD_GRADING: ${CLOUD_GRADING:-false}
     volumes:
       - /data:/data
     healthcheck:
@@ -178,6 +180,41 @@ services:
       redis:
         condition: service_healthy
       db:
+        condition: service_healthy
+    networks:
+      - internal
+
+  dispatcher:
+    build:
+      context: ./services/dispatcher
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      REDIS_URL: ${REDIS_URL}
+      API_URL: http://api:8000
+      RUNPOD_API_KEY: ${RUNPOD_API_KEY:-}
+      DISPATCH_TOKEN: ${DISPATCH_TOKEN:-}
+      RUNPOD_IMAGE: ${RUNPOD_IMAGE:-}
+      RUNPOD_GPU_TYPE: ${RUNPOD_GPU_TYPE:-NVIDIA GeForce RTX 4090}
+      RUNPOD_VOLUME_ID: ${RUNPOD_VOLUME_ID:-}
+      RUNPOD_CLOUD_TYPE: ${RUNPOD_CLOUD_TYPE:-COMMUNITY}
+      RUNPOD_POD_NAME: ${RUNPOD_POD_NAME:-lap-trackr-grader}
+      IDLE_TERMINATE_MINUTES: ${IDLE_TERMINATE_MINUTES:-10}
+    volumes:
+      # Read-only: the dispatcher only reads exported artifacts to upload them.
+      - /data:/data:ro
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import os, redis; redis.Redis.from_url(os.environ['REDIS_URL'], socket_connect_timeout=3, socket_timeout=3).ping()\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    depends_on:
+      redis:
+        condition: service_healthy
+      api:
         condition: service_healthy
     networks:
       - internal
