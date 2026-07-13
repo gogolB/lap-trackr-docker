@@ -20,7 +20,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core.auth import get_current_user, get_current_user_optional
+from app.core.auth import (
+    get_current_user,
+    get_current_user_optional,
+    is_instructor,
+    readable_session_clauses,
+)
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.redis import get_redis
@@ -83,9 +88,7 @@ async def _get_session_for_download(
     """Authorize a download via normal auth OR a valid unexpired signature."""
     if current_user is not None:
         result = await db.execute(
-            select(Session).where(
-                Session.id == session_id, Session.user_id == current_user.id
-            )
+            select(Session).where(*readable_session_clauses(session_id, current_user))
         )
     elif verify_download_signature(str(session_id), scope, expires, sig):
         result = await db.execute(select(Session).where(Session.id == session_id))
@@ -286,19 +289,33 @@ def _build_export_job(
 
 @router.get("/", response_model=list[SessionOut])
 async def list_sessions(
+    user_id: UUID | None = Query(
+        None, description="Instructor only: list another user's sessions"
+    ),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
 ):
+    target_user_id = user_id if user_id is not None else current_user.id
+    if target_user_id != current_user.id and not is_instructor(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Instructor role required",
+        )
     result = await db.execute(
-        select(Session)
-        .where(Session.user_id == current_user.id)
+        select(Session, User.username)
+        .join(User, Session.user_id == User.id)
+        .where(Session.user_id == target_user_id)
         .order_by(Session.created_at.desc())
         .offset(skip)
         .limit(limit)
     )
-    return result.scalars().all()
+    sessions = []
+    for session, username in result.all():
+        session.owner_username = username
+        sessions.append(session)
+    return sessions
 
 
 @router.get("/{session_id}", response_model=SessionDetailOut)
@@ -309,14 +326,15 @@ async def get_session(
 ):
     result = await db.execute(
         select(Session)
-        .options(selectinload(Session.grading_result))
-        .where(Session.id == session_id, Session.user_id == current_user.id)
+        .options(selectinload(Session.grading_result), selectinload(Session.user))
+        .where(*readable_session_clauses(session_id, current_user))
     )
     session = result.scalar_one_or_none()
     if session is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Session not found"
         )
+    session.owner_username = session.user.username
     return session
 
 
@@ -427,6 +445,7 @@ async def start_session(
             detail="Camera start failed",
         )
 
+    session.owner_username = current_user.username
     return session
 
 
@@ -479,6 +498,7 @@ async def stop_session(
         await db.commit()
 
     await db.refresh(session)
+    session.owner_username = current_user.username
     return session
 
 
@@ -571,6 +591,7 @@ async def grade_session(
         )
 
     await db.refresh(session)
+    session.owner_username = current_user.username
     return session
 
 
@@ -634,6 +655,7 @@ async def re_export_session(
         )
 
     await db.refresh(session)
+    session.owner_username = current_user.username
     return session
 
 
@@ -698,6 +720,7 @@ async def retry_session(
         )
 
     await db.refresh(session)
+    session.owner_username = current_user.username
     return session
 
 
@@ -800,9 +823,7 @@ async def get_session_progress(
 ):
     """Return live progress for an in-flight export or grading job."""
     result = await db.execute(
-        select(Session).where(
-            Session.id == session_id, Session.user_id == current_user.id
-        )
+        select(Session).where(*readable_session_clauses(session_id, current_user))
     )
     session = result.scalar_one_or_none()
     if session is None:
@@ -922,9 +943,7 @@ async def get_session_download_url(
 ):
     """Mint a short-lived signed URL for the whole-session ZIP download."""
     result = await db.execute(
-        select(Session).where(
-            Session.id == session_id, Session.user_id == current_user.id
-        )
+        select(Session).where(*readable_session_clauses(session_id, current_user))
     )
     session = result.scalar_one_or_none()
     if session is None:
@@ -948,9 +967,7 @@ async def list_session_artifacts(
 ):
     """List downloadable artifacts (SVO2s, proxies, MP4s, depth archives, results)."""
     result = await db.execute(
-        select(Session).where(
-            Session.id == session_id, Session.user_id == current_user.id
-        )
+        select(Session).where(*readable_session_clauses(session_id, current_user))
     )
     session = result.scalar_one_or_none()
     if session is None:
@@ -973,9 +990,7 @@ async def get_artifact_download_url(
 ):
     """Mint a short-lived signed URL for a single session artifact."""
     result = await db.execute(
-        select(Session).where(
-            Session.id == session_id, Session.user_id == current_user.id
-        )
+        select(Session).where(*readable_session_clauses(session_id, current_user))
     )
     session = result.scalar_one_or_none()
     if session is None:

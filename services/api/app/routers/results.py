@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth import get_current_user
+from app.core.auth import get_current_user, readable_session_clauses
 from app.core.config import settings
 from app.core.database import get_db
 from app.models.models import GradingResult, Session, User
@@ -20,9 +20,7 @@ async def _get_session_for_user(
     session_id: UUID, current_user: User, db: AsyncSession
 ) -> Session:
     result = await db.execute(
-        select(Session).where(
-            Session.id == session_id, Session.user_id == current_user.id
-        )
+        select(Session).where(*readable_session_clauses(session_id, current_user))
     )
     session = result.scalar_one_or_none()
     if session is None:
@@ -72,7 +70,8 @@ async def get_metrics(
     metrics_path = results_dir / "metrics.json"
 
     resolved = metrics_path.resolve()
-    allowed = Path(settings.DATA_DIR).resolve() / "users" / str(current_user.id)
+    # Keyed on the session owner (not the caller) so instructors can read too.
+    allowed = Path(settings.DATA_DIR).resolve() / "users" / str(session.user_id)
     if not str(resolved).startswith(str(allowed)):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
 
@@ -103,7 +102,8 @@ async def get_poses(
     poses_path = results_dir / "poses.json"
 
     resolved = poses_path.resolve()
-    allowed = Path(settings.DATA_DIR).resolve() / "users" / str(current_user.id)
+    # Keyed on the session owner (not the caller) so instructors can read too.
+    allowed = Path(settings.DATA_DIR).resolve() / "users" / str(session.user_id)
     if not str(resolved).startswith(str(allowed)):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
 

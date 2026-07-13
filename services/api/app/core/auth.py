@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.models.models import User
+from app.models.models import Session, User
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 security = HTTPBearer()
@@ -88,6 +88,35 @@ async def get_current_user_optional(
     if credentials is None:
         return None
     return await _resolve_user(credentials.credentials, db)
+
+
+def is_instructor(user: User) -> bool:
+    return user.role == "instructor"
+
+
+async def require_instructor(
+    current_user: User = Depends(get_current_user),
+) -> User:
+    """Restrict an endpoint to instructor users (403 otherwise)."""
+    if not is_instructor(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Instructor role required",
+        )
+    return current_user
+
+
+def readable_session_clauses(session_id: UUID, user: User) -> list:
+    """WHERE clauses for read-only access to a single session.
+
+    Owners can always read their own sessions; instructors can read any
+    session. Mutating endpoints (stop/grade/re-export/retry/regenerate/
+    delete) keep the plain owner filter and must not use this helper.
+    """
+    clauses = [Session.id == session_id]
+    if not is_instructor(user):
+        clauses.append(Session.user_id == user.id)
+    return clauses
 
 
 async def require_dispatch_token(
