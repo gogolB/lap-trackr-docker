@@ -1,0 +1,26 @@
+# Jetson overlay: degraded local grading on the AGX Orin.
+#
+# Switches only the grader service to the l4t-pytorch based image
+# (services/grader/Dockerfile.jetson: CUDA torch on aarch64, v1 pipeline =
+# YOLO11-pose + color, results labelled grading_mode='local_degraded').
+# Everything else comes from docker-compose.yml. Pair with CLOUD_GRADING /
+# LOCAL_PREVIEW in .env to choose between preview-plus-cloud and
+# local-only grading -- see deploy/jetson-local-grading.md.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.jetson.yml up -d --build
+#
+# Match L4T_TAG to the device's JetPack release (cat /etc/nv_tegra_release);
+# see the comments in services/grader/Dockerfile.jetson.
+
+services:
+  grader:
+    build:
+      context: ./services/grader
+      dockerfile: Dockerfile.jetson
+      args:
+        L4T_TAG: ${L4T_TAG:-r36.2.0-pth2.1-py3}
+    environment:
+      # Also set in the image; repeated here so a stale image cannot
+      # silently run the v2 pipeline on the Jetson.
+      PIPELINE_MODE: v1

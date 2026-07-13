@@ -214,9 +214,20 @@ def _serialize_camera_config(config: CameraConfig | None) -> dict:
     }
 
 
-def _grading_queue() -> str:
-    """Grading jobs go to the cloud dispatcher's queue when CLOUD_GRADING is on."""
-    return "cloud_grading_jobs" if settings.CLOUD_GRADING else "grading_jobs"
+def _grading_queues() -> list[str]:
+    """Queues a grading job is pushed onto.
+
+    * CLOUD_GRADING off: the local grader only (current default).
+    * CLOUD_GRADING on: the cloud dispatcher's queue; with LOCAL_PREVIEW also
+      on, the local grader too, so the degraded v1 pipeline produces an
+      instant preview that the authoritative cloud_full result replaces.
+    """
+    if not settings.CLOUD_GRADING:
+        return ["grading_jobs"]
+    queues = ["cloud_grading_jobs"]
+    if settings.LOCAL_PREVIEW:
+        queues.append("grading_jobs")
+    return queues
 
 
 def _build_grading_job(session: Session) -> str:
@@ -548,7 +559,8 @@ async def grade_session(
 
     try:
         await r.delete(f"{JOB_PROGRESS_KEY_PREFIX}{session.id}")
-        await r.lpush(_grading_queue(), job_payload)
+        for queue_name in _grading_queues():
+            await r.lpush(queue_name, job_payload)
     except Exception:
         logger.warning("Failed to enqueue grading job, setting status to failed")
         session.status = SessionStatus.failed
@@ -656,7 +668,7 @@ async def retry_session(
         reset_tip_init = bool(
             session_dir and (session_dir / "tip_init.json").exists()
         )
-        job_queue = "export_jobs"
+        job_queues = ["export_jobs"]
         job_payload = _build_export_job(
             session,
             post_export_status=SessionStatus.awaiting_init,
@@ -664,7 +676,7 @@ async def retry_session(
         )
         session.status = SessionStatus.exporting
     else:
-        job_queue = _grading_queue()
+        job_queues = _grading_queues()
         job_payload = _build_grading_job(session)
         session.status = SessionStatus.grading
     session.job_started_at = datetime.now(timezone.utc)
@@ -674,7 +686,8 @@ async def retry_session(
         await r.delete(f"{JOB_PROGRESS_KEY_PREFIX}{session.id}")
         if original_status == SessionStatus.export_failed:
             await r.delete(f"{EXPORT_CANCEL_KEY_PREFIX}{session.id}")
-        await r.lpush(job_queue, job_payload)
+        for job_queue in job_queues:
+            await r.lpush(job_queue, job_payload)
     except Exception:
         logger.warning("Failed to enqueue retry job, restoring status to %s", original_status.value)
         session.status = original_status

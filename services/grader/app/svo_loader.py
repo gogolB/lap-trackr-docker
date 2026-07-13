@@ -9,9 +9,11 @@ from __future__ import annotations
 import io
 import json
 import logging
+import weakref
 import zipfile
+from collections import OrderedDict
 from pathlib import Path
-from typing import Callable, List, Tuple
+from typing import Callable, Iterator, List, Tuple
 
 import numpy as np
 
@@ -449,19 +451,136 @@ def load_frames_list(
 
 
 # ---------------------------------------------------------------------------
-# Deferred depth loading
+# Deferred (lazy) depth loading
 # ---------------------------------------------------------------------------
+
+class LazyDepthSequence:
+    """Read-only, list-like lazy view over a session's depth archive.
+
+    The pose-estimation consumers (``pose_estimator``, ``fusion``, Pass 4)
+    only ever ``len()``, index and iterate depth maps sequentially, sampling
+    a handful of tip pixels per frame -- so materializing every float32 map
+    (~8 MB/frame at 1080p, ~11 GB/camera for a 4-minute session) is wasted
+    RAM.  This sequence decodes *position -> float32 metres* on access from
+    the underlying :class:`_DepthArchive` (compact zstd or legacy) and keeps
+    only a small LRU cache of decoded maps.
+
+    Supports ``len()``, integer indexing (including negative), slicing and
+    iteration, mirroring the eager ``list[np.ndarray]`` it replaces.  Frames
+    missing from the archive decode to zeros with a warning, exactly like the
+    old eager loader.  ``close()`` releases the archive file handle
+    (``clear()`` is an alias so pipeline code can free eager lists and lazy
+    sequences uniformly); a weakref finalizer closes the handle on garbage
+    collection as a backstop.  Access after close raises ``ValueError``.
+    """
+
+    def __init__(
+        self,
+        npz_path: Path | str,
+        original_indices: list[int],
+        transform: dict | None = None,
+        exports_transformed: bool = True,
+        cache_size: int = 4,
+    ) -> None:
+        self._archive = _DepthArchive(npz_path)
+        try:
+            self._archive.validate_requested(None, original_indices)
+        except Exception:
+            self._archive.close()
+            raise
+        self._indices = [int(i) for i in original_indices]
+        self._transform = transform
+        self._exports_transformed = exports_transformed
+        self._cache: OrderedDict[int, np.ndarray] = OrderedDict()
+        self._cache_size = max(int(cache_size), 1)
+        self._fallback_shape: tuple[int, int] | None = None
+        self._warned_missing: set[int] = set()
+        self._closed = False
+        # Backstop: close the zipfile handle if the sequence is GC'd without
+        # an explicit close()/clear().  zipfile.close() is idempotent.
+        self._finalizer = weakref.finalize(self, self._archive.close)
+
+    def __len__(self) -> int:
+        return len(self._indices)
+
+    def __getitem__(self, key: int | slice) -> np.ndarray | list[np.ndarray]:
+        if isinstance(key, slice):
+            return [self._get(i) for i in range(*key.indices(len(self._indices)))]
+        position = int(key)
+        if position < 0:
+            position += len(self._indices)
+        if not 0 <= position < len(self._indices):
+            raise IndexError("depth frame index out of range")
+        return self._get(position)
+
+    def __iter__(self) -> Iterator[np.ndarray]:
+        for position in range(len(self._indices)):
+            yield self._get(position)
+
+    def _get(self, position: int) -> np.ndarray:
+        if self._closed:
+            raise ValueError(f"Depth archive {self._archive.path} is closed")
+
+        cached = self._cache.get(position)
+        if cached is not None:
+            self._cache.move_to_end(position)
+            return cached
+
+        frame_idx = self._indices[position]
+        depth = self._archive.read_frame(frame_idx)
+        if depth is None:
+            if frame_idx not in self._warned_missing:
+                self._warned_missing.add(frame_idx)
+                logger.warning(
+                    "Depth archive %s has no entry for frame %d; using zeros",
+                    self._archive.path,
+                    frame_idx,
+                )
+            if self._fallback_shape is None:
+                self._fallback_shape = self._archive.first_frame_shape() or (720, 1280)
+            depth = np.zeros(self._fallback_shape, dtype=np.float32)
+        elif self._fallback_shape is None:
+            self._fallback_shape = depth.shape[:2]
+
+        if not self._exports_transformed and self._transform is not None:
+            depth = apply_transforms(depth, self._transform)
+
+        self._cache[position] = depth
+        if len(self._cache) > self._cache_size:
+            self._cache.popitem(last=False)
+        return depth
+
+    def close(self) -> None:
+        """Release the archive handle and drop any cached maps."""
+        self._closed = True
+        self._cache.clear()
+        self._finalizer()
+
+    def clear(self) -> None:
+        """Alias for :meth:`close` matching ``list.clear()``, so the
+        pipelines can free eager lists and lazy sequences the same way."""
+        self.close()
+
+    def __enter__(self) -> "LazyDepthSequence":
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
+
 
 def load_depth_maps(
     svo_path: str,
     original_indices: list[int],
     camera_config: dict | None = None,
     on_progress: Callable[[int, int], None] | None = None,
-) -> list[np.ndarray]:
-    """Load depth maps for previously-loaded frames (deferred depth loading).
+) -> LazyDepthSequence | list[np.ndarray]:
+    """Open depth maps for previously-loaded frames (deferred depth loading).
 
-    Reads the NPZ depth export file and returns float32 depth arrays
-    corresponding to the given *original_indices*.
+    Returns a :class:`LazyDepthSequence` aligned with *original_indices* --
+    a read-only, list-like view that decodes float32-metre maps from the NPZ
+    depth export on access, so a session's full depth never materializes in
+    RAM.  Returns ``[]`` when no depth archive exists on disk.  Callers
+    should ``close()``/``clear()`` the sequence when finished with it.
     """
     session_dir = Path(svo_path).parent
     cam_name = Path(svo_path).stem
@@ -481,39 +600,20 @@ def load_depth_maps(
         logger.warning("No depth file found at %s", npz_path)
         return []
 
-    logger.info("Loading %d depth maps from %s", len(original_indices), npz_path)
-
-    with _DepthArchive(npz_path) as depth_archive:
-        depth_archive.validate_requested(None, original_indices)
-
-        depth_maps: list[np.ndarray] = []
-        total = len(original_indices)
-        fallback_shape: tuple[int, int] | None = None
-
-        for i, frame_idx in enumerate(original_indices):
-            depth = depth_archive.read_frame(frame_idx)
-            if depth is None:
-                logger.warning(
-                    "Depth archive %s has no entry for frame %d; using zeros",
-                    npz_path,
-                    frame_idx,
-                )
-                if fallback_shape is None:
-                    fallback_shape = depth_archive.first_frame_shape() or (720, 1280)
-                depth = np.zeros(fallback_shape, dtype=np.float32)
-            elif fallback_shape is None:
-                fallback_shape = depth.shape[:2]
-
-            if not exports_transformed:
-                depth = apply_transforms(depth, transform)
-
-            depth_maps.append(depth)
-
-            if on_progress and ((i + 1) % 100 == 0 or i + 1 == total):
-                on_progress(i + 1, total)
-
-        logger.info("Loaded %d depth maps", len(depth_maps))
-        return depth_maps
+    depth_maps = LazyDepthSequence(
+        npz_path,
+        original_indices,
+        transform=transform,
+        exports_transformed=exports_transformed,
+    )
+    logger.info(
+        "Opened lazy depth archive %s (%d frames, decoded on access)",
+        npz_path,
+        len(depth_maps),
+    )
+    if on_progress:
+        on_progress(len(original_indices), max(len(original_indices), 1))
+    return depth_maps
 
 
 # ---------------------------------------------------------------------------

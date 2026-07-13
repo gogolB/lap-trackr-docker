@@ -52,6 +52,7 @@ services:
       CAMERA_SERVICE_URL: http://camera:8001
       DISPATCH_TOKEN: ${DISPATCH_TOKEN:-}
       CLOUD_GRADING: ${CLOUD_GRADING:-false}
+      LOCAL_PREVIEW: ${LOCAL_PREVIEW:-false}
     volumes:
       - /data:/data
     healthcheck:

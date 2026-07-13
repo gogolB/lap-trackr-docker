@@ -45,6 +45,17 @@ DEFAULT_FPS: float = float(os.environ.get("DEFAULT_FPS", "30.0"))
 # Pipeline mode: "v2" (6-pass offline) or "legacy" (original multi-pass)
 PIPELINE_MODE: str = os.environ.get("PIPELINE_MODE", "v2")
 
+# grading_mode label recorded on grading_results rows written by this worker.
+# The v1/legacy pipeline (YOLO11-pose + color, no SAM2/CoTracker) is a
+# degraded preview, so its results are labelled "local_degraded" and never
+# overwrite an authoritative cloud_full result (see db.save_results).  The
+# local v2 pipeline keeps the historical NULL label, which is treated as an
+# authoritative local grade.  Cloud results always arrive via the dispatcher
+# and the API's /internal ingest as "cloud_full".
+GRADING_MODE_LABEL: str | None = (
+    None if PIPELINE_MODE == "v2" else "local_degraded"
+)
+
 # SAM2 model paths
 SAM2_MODEL_PATH: str = os.environ.get(
     "SAM2_MODEL_PATH", "/data/models/sam2/sam2.1_hiera_large.pt"

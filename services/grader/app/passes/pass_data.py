@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Sequence
 
 import numpy as np
 
@@ -45,9 +46,10 @@ class PassData:
     on_calib: dict | None = None
     off_calib: dict | None = None
 
-    # Depth maps for single-camera fallback in pass 4
-    on_depth: list[np.ndarray] = field(default_factory=list)
-    off_depth: list[np.ndarray] = field(default_factory=list)
+    # Depth maps for pass 4 — an eager list or a lazy, list-like
+    # svo_loader.LazyDepthSequence (len/index/iter; clear() releases it)
+    on_depth: Sequence[np.ndarray] = field(default_factory=list)
+    off_depth: Sequence[np.ndarray] = field(default_factory=list)
 
     # Original video frame indices for each sampled frame (for tip_init resolution)
     on_frame_indices: list[int] = field(default_factory=list)

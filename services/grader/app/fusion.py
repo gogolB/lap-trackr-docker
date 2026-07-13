@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Any
+from typing import Any, Sequence
 
 import cv2
 import numpy as np
@@ -122,8 +122,8 @@ def _get_intrinsics(calib: dict) -> tuple[float, float, float, float]:
 def fuse_dual_camera(
     on_detections: list[list[Detection]],
     off_detections: list[list[Detection]],
-    on_depth: list[np.ndarray],
-    off_depth: list[np.ndarray],
+    on_depth: Sequence[np.ndarray],
+    off_depth: Sequence[np.ndarray],
     on_calib: dict,
     off_calib: dict,
     stereo_calib: dict,

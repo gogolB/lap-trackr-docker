@@ -50,6 +50,10 @@ class YOLOBackend(ModelBackend):
         from ultralytics import YOLO
 
         logger.info("Loading YOLO model from %s", path)
+        # Ultralytics loads .pt weights and exported models (.engine TensorRT,
+        # .onnx) through the same constructor, so the registered model may
+        # point at a device-local TensorRT engine for faster Jetson inference
+        # (see deploy/jetson-local-grading.md for the export command).
         self._model = YOLO(path)
         logger.info("YOLO model loaded")
 

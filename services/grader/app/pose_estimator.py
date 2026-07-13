@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Any, List
+from typing import Any, List, Sequence
 
 import numpy as np
 
@@ -83,7 +83,7 @@ def _lookup_depth(
 
 def estimate_poses(
     detections: list[list[Detection]],
-    depth_maps: list[np.ndarray],
+    depth_maps: Sequence[np.ndarray],
     fps: float | None = None,
     calibration: dict | None = None,
 ) -> list[dict[str, Any]]:
@@ -93,8 +93,9 @@ def estimate_poses(
     ----------
     detections : list[list[Detection]]
         One list of detections per sampled frame.
-    depth_maps : list[np.ndarray]
-        Corresponding depth maps (same length as *detections*).
+    depth_maps : Sequence[np.ndarray]
+        Corresponding depth maps (same length as *detections*); either an
+        eager list or a lazy ``svo_loader.LazyDepthSequence``.
     fps : float, optional
         Recording FPS used to compute timestamps.
     calibration : dict, optional
@@ -203,8 +204,8 @@ def estimate_poses(
 def estimate_poses_dual(
     on_detections: list[list[Detection]],
     off_detections: list[list[Detection]],
-    on_depth: list[np.ndarray],
-    off_depth: list[np.ndarray],
+    on_depth: Sequence[np.ndarray],
+    off_depth: Sequence[np.ndarray],
     fps: float,
     on_calibration: dict | None = None,
     off_calibration: dict | None = None,

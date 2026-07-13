@@ -11,7 +11,7 @@ from pathlib import Path
 
 import redis
 
-from app.config import CLEANUP_AFTER_GRADE, REDIS_URL
+from app.config import CLEANUP_AFTER_GRADE, GRADING_MODE_LABEL, REDIS_URL
 from app.db import save_error, save_results, update_session_status
 from app.pipeline import grade, run_pipeline
 from app.progress import clear_progress, publish_progress, resolve_camera_config
@@ -120,10 +120,19 @@ def main() -> None:
                 results = grade(job, on_progress=on_progress)
 
                 publish_progress(redis_client, session_id, "complete", 1, 1)
-                save_results(session_id, results)
+                save_results(session_id, results, grading_mode=GRADING_MODE_LABEL)
                 update_session_status(session_id, "graded")
                 if CLEANUP_AFTER_GRADE:
-                    _run_post_grade_cleanup(session_id, job)
+                    if GRADING_MODE_LABEL == "local_degraded":
+                        # A degraded preview is not the authoritative grade;
+                        # keep the exported artifacts so the cloud pipeline
+                        # (or a re-grade) can still consume them.
+                        logger.info(
+                            "Session %s: skipping post-grade cleanup for degraded preview",
+                            session_id,
+                        )
+                    else:
+                        _run_post_grade_cleanup(session_id, job)
                 clear_progress(redis_client, session_id)
                 logger.info("Session %s: grading complete", session_id)
 

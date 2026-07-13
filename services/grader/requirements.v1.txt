@@ -1,0 +1,18 @@
+# Dependencies for the degraded v1 pipeline only (Dockerfile.jetson).
+#
+# The v1 pipeline is YOLO11-pose + color detection: SAM2, CoTracker and their
+# git deps from requirements.grader.txt are deliberately omitted -- the worker
+# degrades those stages to empty detections when the packages are absent.
+#
+# torch/torchvision are NOT listed: they come CUDA-enabled from the
+# l4t-pytorch base image, and these pins are chosen so pip leaves them alone
+# (ultralytics' torch requirement is satisfied by the preinstalled build).
+redis>=5.0,<6.0
+sqlalchemy>=2.0,<3.0
+psycopg2-binary>=2.9,<3.0
+numpy>=1.26,<2.0
+scipy>=1.11,<1.15
+opencv-python-headless>=4.10,<5.0
+zstandard>=0.22,<1.0
+ultralytics>=8.3,<9.0
+rich>=13.0,<15.0
