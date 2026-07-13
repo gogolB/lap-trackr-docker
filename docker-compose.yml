@@ -51,6 +51,7 @@ services:
       CALIBRATION_DIR: ${CALIBRATION_DIR:-/data/calibration}
       CAMERA_SERVICE_URL: http://camera:8001
       DISPATCH_TOKEN: ${DISPATCH_TOKEN:-}
+      STATION_TOKEN: ${STATION_TOKEN:-}
       CLOUD_GRADING: ${CLOUD_GRADING:-false}
       LOCAL_PREVIEW: ${LOCAL_PREVIEW:-false}
     volumes:
@@ -215,6 +216,37 @@ services:
     depends_on:
       redis:
         condition: service_healthy
+      api:
+        condition: service_healthy
+    networks:
+      - internal
+
+  streamdeck:
+    build:
+      context: ./services/streamdeck
+      dockerfile: Dockerfile
+    # Opt-in: the deck is optional bench hardware. Start it with
+    #   docker compose --profile deck up -d
+    # (see deploy/stream-deck.md, including the required host udev rule).
+    profiles: ["deck"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    # The streamdeck library talks to the deck through hidapi's libusb
+    # backend, i.e. plain usbfs nodes under /dev/bus/usb. Binding the whole
+    # usbfs tree plus a cgroup rule for the USB character-device major (189)
+    # survives re-enumeration (unplug/replug allocates a new device node,
+    # which a static `devices:` entry would miss) without `privileged`.
+    device_cgroup_rules:
+      - 'c 189:* rmw'
+    volumes:
+      - /dev/bus/usb:/dev/bus/usb
+    environment:
+      API_URL: http://api:8000
+      STATION_TOKEN: ${STATION_TOKEN:-}
+      POLL_INTERVAL: ${DECK_POLL_INTERVAL:-2}
+      BRIGHTNESS: ${DECK_BRIGHTNESS:-60}
+    depends_on:
       api:
         condition: service_healthy
     networks:

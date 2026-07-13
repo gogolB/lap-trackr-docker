@@ -16,6 +16,11 @@ class Settings(BaseSettings):
     # on the /internal/* results-ingest endpoints). No default: ingest is
     # disabled (503) until this is set.
     DISPATCH_TOKEN: str | None = None
+    # Shared secret for the Stream Deck daemon (service-to-service auth on
+    # the /station/* endpoints). No default: the station API is disabled
+    # (503) until this is set. The deck never holds user passwords or JWTs;
+    # it acts as the "station user" (most recent web login) via this token.
+    STATION_TOKEN: str | None = None
     # Route grading jobs to the cloud dispatcher (`cloud_grading_jobs` queue)
     # instead of the local grader (`grading_jobs`). Off by default so nothing
     # changes until the dispatcher is configured and enabled.

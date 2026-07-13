@@ -1,0 +1,12 @@
+# Elgato Stream Deck (all models, vendor id 0fd9) -- lap-trackr bench control.
+#
+# Grants group `plugdev` read/write on both the usbfs node (used by the
+# streamdeck container via hidapi's libusb backend) and the hidraw node
+# (handy for host-side debugging), and tags the device for logind uaccess.
+#
+# Install (as root on the Jetson):
+#   cp deploy/udev/99-streamdeck.rules /etc/udev/rules.d/
+#   udevadm control --reload-rules && udevadm trigger
+# then unplug/replug the deck. See deploy/stream-deck.md.
+SUBSYSTEM=="usb", ATTRS{idVendor}=="0fd9", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="0fd9", MODE="0660", GROUP="plugdev", TAG+="uaccess"

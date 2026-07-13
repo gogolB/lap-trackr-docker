@@ -145,6 +145,33 @@ async def require_dispatch_token(
         )
 
 
+async def require_station_token(
+    x_station_token: str = Header(default=""),
+) -> None:
+    """Service-to-service auth for the Stream Deck daemon.
+
+    Compares the ``X-Station-Token`` header against ``STATION_TOKEN`` using a
+    constant-time check (same pattern as ``require_dispatch_token``). The
+    /station/* endpoints act as the station user server-side; the deck never
+    holds user passwords or JWTs.
+    """
+    if not settings.STATION_TOKEN:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Station control is disabled: STATION_TOKEN is not configured "
+                "on the API service"
+            ),
+        )
+    if not hmac.compare_digest(
+        x_station_token.encode(), settings.STATION_TOKEN.encode()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid station token",
+        )
+
+
 async def get_current_user_or_token(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_optional),
     token: Optional[str] = Query(None),

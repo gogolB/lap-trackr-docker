@@ -338,20 +338,23 @@ async def get_session(
     return session
 
 
-@router.post("/start", response_model=SessionOut, status_code=status.HTTP_201_CREATED)
-async def start_session(
-    body: SessionStartRequest = SessionStartRequest(),
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
+async def start_recording_for_user(
+    user: User, name: str, db: AsyncSession
+) -> Session:
+    """Create a session for ``user`` and start the cameras recording into it.
+
+    Shared by POST /sessions/start (the logged-in web user) and
+    POST /station/record/start (the Stream Deck acting as the station user)
+    so both paths stay identical.
+    """
     now = datetime.now(timezone.utc)
     timestamp = now.strftime("%Y-%m-%d_%H-%M-%S")
     session_dir = str(
-        Path(settings.DATA_DIR) / "users" / str(current_user.id) / timestamp
+        Path(settings.DATA_DIR) / "users" / str(user.id) / timestamp
     )
 
     # Generate default name if not provided
-    session_name = body.name.strip() if body.name else ""
+    session_name = name.strip() if name else ""
     if not session_name:
         session_name = f"Session {now.strftime('%b %d, %Y %I:%M %p')}"
 
@@ -367,7 +370,7 @@ async def start_session(
         )
 
     session = Session(
-        user_id=current_user.id,
+        user_id=user.id,
         name=session_name,
         started_at=now,
         status=SessionStatus.recording,
@@ -399,7 +402,7 @@ async def start_session(
     active_camera_config = config_result.scalar_one_or_none()
     metadata = {
         "session_id": str(session.id),
-        "user_id": str(current_user.id),
+        "user_id": str(user.id),
         "started_at": now.isoformat(),
         "cameras": {},
         "camera_config": _serialize_camera_config(active_camera_config),
@@ -445,27 +448,28 @@ async def start_session(
             detail="Camera start failed",
         )
 
-    session.owner_username = current_user.username
+    session.owner_username = user.username
     return session
 
 
-@router.post("/{session_id}/stop", response_model=SessionOut)
-async def stop_session(
-    session_id: UUID,
+@router.post("/start", response_model=SessionOut, status_code=status.HTTP_201_CREATED)
+async def start_session(
+    body: SessionStartRequest = SessionStartRequest(),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-    r: redis.Redis = Depends(get_redis),
 ):
-    result = await db.execute(
-        select(Session).where(
-            Session.id == session_id, Session.user_id == current_user.id
-        ).with_for_update()
-    )
-    session = result.scalar_one_or_none()
-    if session is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Session not found"
-        )
+    return await start_recording_for_user(current_user, body.name, db)
+
+
+async def stop_recording_session(
+    session: Session, db: AsyncSession, r: redis.Redis
+) -> Session:
+    """Stop the cameras and queue the export job for a recording session.
+
+    Caller must hold the session row locked (``with_for_update``). Shared by
+    POST /sessions/{id}/stop and POST /station/record/stop; the status guard
+    lives here so both paths stay identical.
+    """
     if session.status != SessionStatus.recording:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -498,6 +502,27 @@ async def stop_session(
         await db.commit()
 
     await db.refresh(session)
+    return session
+
+
+@router.post("/{session_id}/stop", response_model=SessionOut)
+async def stop_session(
+    session_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    r: redis.Redis = Depends(get_redis),
+):
+    result = await db.execute(
+        select(Session).where(
+            Session.id == session_id, Session.user_id == current_user.id
+        ).with_for_update()
+    )
+    session = result.scalar_one_or_none()
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Session not found"
+        )
+    session = await stop_recording_session(session, db, r)
     session.owner_username = current_user.username
     return session
 
@@ -544,23 +569,15 @@ async def _reject_if_regenerating(r: redis.Redis, session_id: UUID) -> None:
         )
 
 
-@router.post("/{session_id}/grade", response_model=SessionOut)
-async def grade_session(
-    session_id: UUID,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-    r: redis.Redis = Depends(get_redis),
-):
-    result = await db.execute(
-        select(Session).where(
-            Session.id == session_id, Session.user_id == current_user.id
-        ).with_for_update()
-    )
-    session = result.scalar_one_or_none()
-    if session is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Session not found"
-        )
+async def enqueue_grading_session(
+    session: Session, db: AsyncSession, r: redis.Redis
+) -> Session:
+    """Queue a grading job for a completed (or already graded) session.
+
+    Caller must hold the session row locked (``with_for_update``). Shared by
+    POST /sessions/{id}/grade and POST /station/grade; the status guard lives
+    here so both paths stay identical.
+    """
     if session.status not in (SessionStatus.completed, SessionStatus.graded):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -569,7 +586,7 @@ async def grade_session(
                 f"(current status: {session.status.value})"
             ),
         )
-    await _reject_if_regenerating(r, session_id)
+    await _reject_if_regenerating(r, session.id)
 
     job_payload = _build_grading_job(session)
 
@@ -591,6 +608,27 @@ async def grade_session(
         )
 
     await db.refresh(session)
+    return session
+
+
+@router.post("/{session_id}/grade", response_model=SessionOut)
+async def grade_session(
+    session_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    r: redis.Redis = Depends(get_redis),
+):
+    result = await db.execute(
+        select(Session).where(
+            Session.id == session_id, Session.user_id == current_user.id
+        ).with_for_update()
+    )
+    session = result.scalar_one_or_none()
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Session not found"
+        )
+    session = await enqueue_grading_session(session, db, r)
     session.owner_username = current_user.username
     return session
 
@@ -659,30 +697,21 @@ async def re_export_session(
     return session
 
 
-@router.post("/{session_id}/retry", response_model=SessionOut)
-async def retry_session(
-    session_id: UUID,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-    r: redis.Redis = Depends(get_redis),
-):
-    """Retry a failed or export_failed session by re-queuing the appropriate job."""
-    result = await db.execute(
-        select(Session).where(
-            Session.id == session_id, Session.user_id == current_user.id
-        ).with_for_update()
-    )
-    session = result.scalar_one_or_none()
-    if session is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Session not found"
-        )
+async def retry_failed_session(
+    session: Session, db: AsyncSession, r: redis.Redis
+) -> Session:
+    """Retry a failed or export_failed session by re-queuing the appropriate job.
+
+    Caller must hold the session row locked (``with_for_update``). Shared by
+    POST /sessions/{id}/retry and POST /station/retry; the status guard lives
+    here so both paths stay identical.
+    """
     if session.status not in (SessionStatus.failed, SessionStatus.export_failed):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Only failed or export_failed sessions can be retried (current status: {session.status.value})",
         )
-    await _reject_if_regenerating(r, session_id)
+    await _reject_if_regenerating(r, session.id)
 
     original_status = session.status
     if original_status == SessionStatus.export_failed:
@@ -720,6 +749,28 @@ async def retry_session(
         )
 
     await db.refresh(session)
+    return session
+
+
+@router.post("/{session_id}/retry", response_model=SessionOut)
+async def retry_session(
+    session_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    r: redis.Redis = Depends(get_redis),
+):
+    """Retry a failed or export_failed session by re-queuing the appropriate job."""
+    result = await db.execute(
+        select(Session).where(
+            Session.id == session_id, Session.user_id == current_user.id
+        ).with_for_update()
+    )
+    session = result.scalar_one_or_none()
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Session not found"
+        )
+    session = await retry_failed_session(session, db, r)
     session.owner_username = current_user.username
     return session
 
@@ -814,6 +865,40 @@ async def regenerate_session_artifact(
     }
 
 
+async def read_job_progress(r: redis.Redis, session_id: UUID) -> dict | None:
+    """Parse the ``job_progress:{session_id}`` Redis hash, or None if absent.
+
+    Shared by GET /sessions/{id}/progress and GET /station/status; the hash
+    is written identically by the grader, exporter and cloud dispatcher.
+    """
+    data = await r.hgetall(f"{JOB_PROGRESS_KEY_PREFIX}{session_id}")
+    if not data:
+        return None
+
+    stages: dict[str, dict] = {}
+    for key, value in data.items():
+        if not key.startswith(STAGE_FIELD_PREFIX):
+            continue
+        stage_name = key[len(STAGE_FIELD_PREFIX):]
+        try:
+            stages[stage_name] = json.loads(value)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+
+    return {
+        "stage": data.get("stage", ""),
+        "current": int(data.get("current", 0)),
+        "total": int(data.get("total", 0)),
+        "percent": float(data.get("percent", 0)),
+        "detail": data.get("detail", ""),
+        "updated_at": float(data["updated_at"]) if data.get("updated_at") else None,
+        "stage_started_at": float(data["stage_started_at"])
+        if data.get("stage_started_at")
+        else None,
+        "stages": stages,
+    }
+
+
 @router.get("/{session_id}/progress")
 async def get_session_progress(
     session_id: UUID,
@@ -831,9 +916,8 @@ async def get_session_progress(
             status_code=status.HTTP_404_NOT_FOUND, detail="Session not found"
         )
 
-    data = await r.hgetall(f"{JOB_PROGRESS_KEY_PREFIX}{session_id}")
-
-    if not data:
+    progress = await read_job_progress(r, session_id)
+    if progress is None:
         return {
             "session_id": str(session_id),
             "status": session.status.value,
@@ -847,29 +931,10 @@ async def get_session_progress(
             "stages": {},
         }
 
-    stages: dict[str, dict] = {}
-    for key, value in data.items():
-        if not key.startswith(STAGE_FIELD_PREFIX):
-            continue
-        stage_name = key[len(STAGE_FIELD_PREFIX):]
-        try:
-            stages[stage_name] = json.loads(value)
-        except (TypeError, ValueError, json.JSONDecodeError):
-            continue
-
     return {
         "session_id": str(session_id),
         "status": session.status.value,
-        "stage": data.get("stage", ""),
-        "current": int(data.get("current", 0)),
-        "total": int(data.get("total", 0)),
-        "percent": float(data.get("percent", 0)),
-        "detail": data.get("detail", ""),
-        "updated_at": float(data["updated_at"]) if data.get("updated_at") else None,
-        "stage_started_at": float(data["stage_started_at"])
-        if data.get("stage_started_at")
-        else None,
-        "stages": stages,
+        **progress,
     }
 
 
