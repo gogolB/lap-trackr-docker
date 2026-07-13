@@ -76,7 +76,9 @@ async function request<T>(
       return undefined as T;
     }
 
-    return response.json();
+    // Some endpoints (e.g. 202 Accepted) may return an empty body.
+    const text = await response.text();
+    return text ? (JSON.parse(text) as T) : (undefined as T);
   } finally {
     clearTimeout(timeoutId);
   }
@@ -89,9 +91,12 @@ export interface LoginResponse {
   token_type: string;
 }
 
+export type UserRole = "trainee" | "instructor";
+
 export interface User {
   id: string;
   username: string;
+  role: UserRole;
   created_at: string;
 }
 
@@ -143,6 +148,8 @@ export interface Session {
   on_axis_path: string | null;
   off_axis_path: string | null;
   created_at: string;
+  /** Present on instructor listings (e.g. GET /sessions?user_id=...) */
+  owner_username?: string;
 }
 
 export interface SessionDetail extends Session {
@@ -159,8 +166,9 @@ export function getSessionDuration(session: Session): number | null {
   return Math.floor((end - start) / 1000);
 }
 
-export async function getSessions(): Promise<Session[]> {
-  return request<Session[]>("/api/sessions/");
+export async function getSessions(userId?: string): Promise<Session[]> {
+  const qs = userId ? `?user_id=${encodeURIComponent(userId)}` : "";
+  return request<Session[]>(`/api/sessions/${qs}`);
 }
 
 export async function getSession(id: string): Promise<SessionDetail> {
@@ -249,18 +257,60 @@ export interface DownloadUrl {
   expires_at: string;
 }
 
-export async function downloadSession(id: string): Promise<void> {
-  // Ask the API for a short-lived signed URL, then hand it to the browser as
-  // a plain anchor navigation so the ZIP streams straight to disk instead of
-  // buffering the whole file in memory as a Blob.
-  const { url } = await request<DownloadUrl>(`/api/sessions/${id}/download-url`);
-
+/**
+ * Hand a (short-lived, signed) URL to the browser as a plain anchor
+ * navigation so the file streams straight to disk instead of buffering the
+ * whole payload in memory as a Blob.
+ */
+function triggerBrowserDownload(url: string): void {
   const a = document.createElement("a");
   a.href = url;
   a.style.display = "none";
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
+}
+
+export async function downloadSession(id: string): Promise<void> {
+  const { url } = await request<DownloadUrl>(`/api/sessions/${id}/download-url`);
+  triggerBrowserDownload(url);
+}
+
+// ---- Session Artifacts ----
+
+export interface SessionArtifact {
+  filename: string;
+  size_bytes: number;
+  kind: string;
+}
+
+export type RegenerableArtifact = "classic_npz" | "full_mp4";
+
+export async function getSessionArtifacts(
+  id: string
+): Promise<SessionArtifact[]> {
+  return request<SessionArtifact[]>(`/api/sessions/${id}/artifacts`);
+}
+
+export async function downloadSessionArtifact(
+  id: string,
+  filename: string
+): Promise<void> {
+  const { url } = await request<DownloadUrl>(
+    `/api/sessions/${id}/artifacts/${encodeURIComponent(filename)}/download-url`
+  );
+  triggerBrowserDownload(url);
+}
+
+/** Queue regeneration of a derived artifact (returns 202 Accepted). */
+export async function regenerateArtifact(
+  id: string,
+  artifact: RegenerableArtifact
+): Promise<void> {
+  await request<unknown>(`/api/sessions/${id}/regenerate`, {
+    method: "POST",
+    body: JSON.stringify({ artifact }),
+  });
 }
 
 // ---- Grading ----
@@ -283,6 +333,9 @@ export async function reExportSession(id: string): Promise<Session> {
   });
 }
 
+/** null = authoritative local / legacy result */
+export type GradingMode = "cloud_full" | "local_degraded" | null;
+
 export interface GradingResult {
   id: string;
   session_id: string;
@@ -292,6 +345,7 @@ export interface GradingResult {
   path_length: number | null;
   economy_of_motion: number | null;
   total_time: number | null;
+  grading_mode: GradingMode;
   completed_at: string | null;
   error: string | null;
   warnings: string[] | null;
@@ -599,6 +653,85 @@ export async function updateTipInit(
  */
 export function getSampleFrameUrl(id: string, filename: string): string {
   return `${BASE_URL}/api/sessions/${id}/sample-frame/${encodeURIComponent(filename)}`;
+}
+
+// ---- Users (instructor) ----
+
+export interface UserSummary {
+  id: string;
+  username: string;
+  role: UserRole;
+  created_at: string;
+  session_count: number;
+  graded_count: number;
+  last_session_at: string | null;
+}
+
+export async function getUsers(): Promise<UserSummary[]> {
+  return request<UserSummary[]>("/api/users");
+}
+
+// ---- Trends ----
+
+export interface TrendMetrics {
+  workspace_volume: number | null;
+  avg_speed: number | null;
+  max_jerk: number | null;
+  path_length: number | null;
+  economy_of_motion: number | null;
+  total_time: number | null;
+}
+
+export interface TrendSession {
+  session_id: string;
+  name: string;
+  started_at: string;
+  grading_mode: GradingMode;
+  metrics: TrendMetrics;
+}
+
+export interface TrendsHistory {
+  user_id: string;
+  username: string;
+  /** Graded sessions only, chronological ascending */
+  sessions: TrendSession[];
+}
+
+export async function getTrendsHistory(
+  userId?: string
+): Promise<TrendsHistory> {
+  const qs = userId ? `?user_id=${encodeURIComponent(userId)}` : "";
+  return request<TrendsHistory>(`/api/trends/history${qs}`);
+}
+
+export interface CohortUserTrend {
+  user_id: string;
+  username: string;
+  session_count: number;
+  latest: TrendMetrics;
+  mean: TrendMetrics;
+}
+
+export interface CohortTrends {
+  users: CohortUserTrend[];
+  cohort_mean: TrendMetrics;
+}
+
+export async function getTrendsCohort(): Promise<CohortTrends> {
+  return request<CohortTrends>("/api/trends/cohort");
+}
+
+// ---- System Disk ----
+
+export interface DiskUsage {
+  total_bytes: number;
+  used_bytes: number;
+  free_bytes: number;
+  session_count: number;
+}
+
+export async function getDiskUsage(): Promise<DiskUsage> {
+  return request<DiskUsage>("/api/system/disk");
 }
 
 // ---- System Health ----

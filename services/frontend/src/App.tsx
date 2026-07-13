@@ -10,6 +10,8 @@ import LiveView from "./pages/LiveView";
 import SessionList from "./pages/SessionList";
 import SessionDetail from "./pages/SessionDetail";
 import TipInitPage from "./pages/TipInitPage";
+import ProgressPage from "./pages/ProgressPage";
+import TraineesPage from "./pages/TraineesPage";
 import ModelsPage from "./pages/ModelsPage";
 import HealthPage from "./pages/HealthPage";
 import ConfigPage from "./pages/ConfigPage";
@@ -77,6 +79,23 @@ export default function App() {
               <Route path="/sessions" element={<SessionList />} />
               <Route path="/sessions/:id" element={<SessionDetail />} />
               <Route path="/sessions/:id/init" element={<TipInitPage />} />
+              <Route path="/progress" element={<ProgressPage />} />
+              <Route
+                path="/trainees"
+                element={
+                  <ProtectedRoute allowedRoles={["instructor"]}>
+                    <TraineesPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/trainees/:userId/progress"
+                element={
+                  <ProtectedRoute allowedRoles={["instructor"]}>
+                    <ProgressPage />
+                  </ProtectedRoute>
+                }
+              />
               <Route path="/models" element={<ModelsPage />} />
               <Route path="/config" element={<ConfigPage />} />
               <Route path="/health" element={<HealthPage />} />

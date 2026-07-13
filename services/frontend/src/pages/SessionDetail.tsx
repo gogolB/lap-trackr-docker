@@ -21,29 +21,19 @@ import {
   downloadSession,
   getSessionDuration,
   getSessionProgress,
+  getSessionArtifacts,
+  downloadSessionArtifact,
+  regenerateArtifact,
   type MetricsData,
   type JobProgress,
+  type RegenerableArtifact,
   type SessionDetail as SessionDetailType,
 } from "../api/client";
 import StatusBadge from "../components/StatusBadge";
-
-function formatDate(iso: string): string {
-  return new Date(iso).toLocaleDateString("en-US", {
-    weekday: "long",
-    month: "long",
-    day: "numeric",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
-function formatDuration(seconds: number | null): string {
-  if (seconds === null || seconds === undefined) return "--:--";
-  const mins = Math.floor(seconds / 60);
-  const secs = Math.floor(seconds % 60);
-  return `${mins}m ${secs}s`;
-}
+import GradingModeBadge from "../components/GradingModeBadge";
+import { useAuth } from "../hooks/useAuth";
+import { formatDate, formatDuration, formatBytes } from "../utils/format";
+import { METRIC_LABELS, type MetricKey } from "../utils/metrics";
 
 function formatMetricValue(value: number | null | undefined): string {
   if (value === undefined || value === null) return "N/A";
@@ -62,15 +52,6 @@ function instrumentDotClass(label: string): string {
   if (label.includes("pink") || label.includes("right")) return "bg-pink-400";
   return "bg-cyan-400";
 }
-
-const METRIC_LABELS: Record<string, { label: string; unit: string }> = {
-  workspace_volume: { label: "Workspace Volume", unit: "cm\u00B3" },
-  avg_speed: { label: "Average Speed", unit: "cm/s" },
-  max_jerk: { label: "Max Jerk", unit: "cm/s\u00B3" },
-  path_length: { label: "Path Length", unit: "cm" },
-  economy_of_motion: { label: "Economy of Motion", unit: "%" },
-  total_time: { label: "Total Time", unit: "s" },
-};
 
 const CHART_COLORS = [
   "#14b8a6", // teal-500
@@ -238,6 +219,7 @@ export default function SessionDetail() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const { user } = useAuth();
 
   const [isGrading, setIsGrading] = useState(false);
   const [isRetrying, setIsRetrying] = useState(false);
@@ -245,6 +227,9 @@ export default function SessionDetail() {
   const [isDeleting, setIsDeleting] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [actionError, setActionError] = useState("");
+  const [pendingRegen, setPendingRegen] = useState<RegenerableArtifact | null>(
+    null
+  );
 
   // Fetch session - poll every 3s while grading
   const {
@@ -270,14 +255,70 @@ export default function SessionDetail() {
     enabled: !!id && session?.status === "graded",
   });
 
-  // Fetch live progress while exporting or grading
+  // Fetch live progress while exporting or grading (also while an artifact
+  // regeneration has been queued, since that job surfaces the same way)
   const isProcessing = session?.status === "exporting" || session?.status === "grading";
+  const shouldPollProgress = isProcessing || pendingRegen !== null;
   const { data: progress } = useQuery({
     queryKey: ["progress", id],
     queryFn: () => getSessionProgress(id!),
-    enabled: !!id && isProcessing,
-    refetchInterval: isProcessing ? 2000 : false,
+    enabled: !!id && shouldPollProgress,
+    refetchInterval: shouldPollProgress ? 2000 : false,
   });
+
+  // Artifacts once the session has exported files
+  const hasArtifacts =
+    session?.status === "completed" || session?.status === "graded";
+  const { data: artifacts } = useQuery({
+    queryKey: ["artifacts", id],
+    queryFn: () => getSessionArtifacts(id!),
+    enabled: !!id && hasArtifacts,
+    // Keep the list fresh while a regeneration is running
+    refetchInterval: pendingRegen ? 5000 : false,
+  });
+
+  // Clear the pending-regeneration flag once the job reports a terminal state
+  React.useEffect(() => {
+    if (!pendingRegen || !progress) return;
+    const terminal =
+      progress.status === "completed" ||
+      progress.status === "complete" ||
+      progress.status === "failed" ||
+      progress.stage === "complete";
+    if (terminal) {
+      setPendingRegen(null);
+      queryClient.invalidateQueries({ queryKey: ["artifacts", id] });
+      queryClient.invalidateQueries({ queryKey: ["session", id] });
+    }
+  }, [pendingRegen, progress, queryClient, id]);
+
+  const handleRegenerate = async (artifact: RegenerableArtifact) => {
+    if (!id) return;
+    setActionError("");
+    setPendingRegen(artifact);
+    try {
+      await regenerateArtifact(id, artifact);
+      queryClient.invalidateQueries({ queryKey: ["session", id] });
+      queryClient.invalidateQueries({ queryKey: ["progress", id] });
+    } catch (err) {
+      setPendingRegen(null);
+      setActionError(
+        err instanceof Error ? err.message : "Failed to queue regeneration."
+      );
+    }
+  };
+
+  const handleArtifactDownload = async (filename: string) => {
+    if (!id) return;
+    setActionError("");
+    try {
+      await downloadSessionArtifact(id, filename);
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "Failed to download artifact."
+      );
+    }
+  };
 
   const handleGrade = async () => {
     if (!id) return;
@@ -387,20 +428,27 @@ export default function SessionDetail() {
     ? Object.entries(metrics)
         .filter(([key]) => key in METRIC_LABELS)
         .map(([key, value]) => ({
-          name: METRIC_LABELS[key]?.label ?? key,
+          name: METRIC_LABELS[key as MetricKey]?.label ?? key,
           value: Number(value),
-          unit: METRIC_LABELS[key]?.unit ?? "",
+          unit: METRIC_LABELS[key as MetricKey]?.unit ?? "",
         }))
     : [];
   const perInstrumentMetrics = metrics?.per_instrument
     ? Object.entries(metrics.per_instrument)
     : [];
 
+  // Instructors can view other users' sessions read-only: hide mutating
+  // actions when the session doesn't belong to the current user.
+  const isOwner = !!user && user.id === session.user_id;
+
   const canReExport =
+    isOwner &&
     (!!session.on_axis_path || !!session.off_axis_path) &&
     session.status !== "recording" &&
     session.status !== "grading";
-  const canGrade = session.status === "completed" || session.status === "graded";
+  const canGrade =
+    isOwner &&
+    (session.status === "completed" || session.status === "graded");
   const exportStageProgress =
     session.status === "exporting"
       ? buildStageProgress(EXPORT_STAGES, progress)
@@ -430,12 +478,15 @@ export default function SessionDetail() {
               <StatusBadge status={session.status} />
             </div>
             <div className="flex flex-wrap items-center gap-x-6 gap-y-1 text-sm text-slate-400">
-              <span>Started: {formatDate(session.started_at)}</span>
+              {!isOwner && session.owner_username && (
+                <span>Trainee: {session.owner_username}</span>
+              )}
+              <span>Started: {formatDate(session.started_at, "long")}</span>
               {session.stopped_at && (
-                <span>Stopped: {formatDate(session.stopped_at)}</span>
+                <span>Stopped: {formatDate(session.stopped_at, "long")}</span>
               )}
               <span>
-                Duration: {formatDuration(getSessionDuration(session))}
+                Duration: {formatDuration(getSessionDuration(session), "words")}
               </span>
             </div>
           </div>
@@ -498,7 +549,7 @@ export default function SessionDetail() {
             )}
 
             {/* Initialize tips */}
-            {session.status === "awaiting_init" && (
+            {isOwner && session.status === "awaiting_init" && (
               <button
                 onClick={() => navigate(`/sessions/${id}/init`)}
                 className="btn-primary gap-2"
@@ -559,7 +610,7 @@ export default function SessionDetail() {
             )}
 
             {/* Retry failed sessions */}
-            {(session.status === "failed" || session.status === "export_failed") && (
+            {isOwner && (session.status === "failed" || session.status === "export_failed") && (
               <button
                 onClick={handleRetry}
                 disabled={isRetrying}
@@ -592,7 +643,7 @@ export default function SessionDetail() {
             )}
 
             {/* Delete button */}
-            {!showDeleteConfirm ? (
+            {isOwner && (!showDeleteConfirm ? (
               <button
                 onClick={() => setShowDeleteConfirm(true)}
                 className="btn-secondary gap-2 text-red-400 hover:bg-red-600 hover:text-white"
@@ -629,7 +680,7 @@ export default function SessionDetail() {
                   Cancel
                 </button>
               </div>
-            )}
+            ))}
           </div>
         </div>
       </div>
@@ -758,12 +809,14 @@ export default function SessionDetail() {
                 Instrument tips have been auto-detected. Review and confirm their positions before grading.
               </p>
             </div>
-            <button
-              onClick={() => navigate(`/sessions/${id}/init`)}
-              className="btn-primary gap-2"
-            >
-              Initialize Tips
-            </button>
+            {isOwner && (
+              <button
+                onClick={() => navigate(`/sessions/${id}/init`)}
+                className="btn-primary gap-2"
+              >
+                Initialize Tips
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -890,6 +943,14 @@ export default function SessionDetail() {
       {/* Graded results */}
       {session.status === "graded" && metrics && (
         <>
+          {/* Results header with grading-mode badge */}
+          <div className="flex items-center gap-3">
+            <h2 className="text-lg font-semibold text-white">Results</h2>
+            <GradingModeBadge
+              mode={session.grading_result?.grading_mode ?? null}
+            />
+          </div>
+
           {/* Metric cards */}
           <div className="grid grid-cols-2 gap-4 md:grid-cols-3 lg:grid-cols-6">
             {Object.entries(METRIC_LABELS).map(([key, meta]) => {
@@ -996,6 +1057,106 @@ export default function SessionDetail() {
             </div>
           </div>
         </>
+      )}
+
+      {/* Artifacts */}
+      {hasArtifacts && (
+        <div className="card">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-lg font-semibold text-white">Artifacts</h2>
+            {isOwner && (
+              <div className="flex items-center gap-3">
+                <button
+                  onClick={() => handleRegenerate("classic_npz")}
+                  disabled={pendingRegen !== null || isProcessing}
+                  className="btn-secondary gap-2"
+                >
+                  {pendingRegen === "classic_npz" ? (
+                    <>
+                      <span className="h-4 w-4 animate-spin rounded-full border-2 border-slate-400/30 border-t-slate-400" />
+                      Regenerating...
+                    </>
+                  ) : (
+                    "Regenerate Full Depth NPZ"
+                  )}
+                </button>
+                <button
+                  onClick={() => handleRegenerate("full_mp4")}
+                  disabled={pendingRegen !== null || isProcessing}
+                  className="btn-secondary gap-2"
+                >
+                  {pendingRegen === "full_mp4" ? (
+                    <>
+                      <span className="h-4 w-4 animate-spin rounded-full border-2 border-slate-400/30 border-t-slate-400" />
+                      Regenerating...
+                    </>
+                  ) : (
+                    "Regenerate Full-Res MP4s"
+                  )}
+                </button>
+              </div>
+            )}
+          </div>
+
+          {pendingRegen && (
+            <div className="mb-4 rounded-lg bg-slate-700/30 px-4 py-3 text-sm text-slate-300">
+              Regeneration queued — the artifact list will refresh when the job
+              finishes.
+            </div>
+          )}
+
+          {!artifacts ? (
+            <div className="flex items-center justify-center py-8">
+              <div className="h-6 w-6 animate-spin rounded-full border-2 border-slate-600 border-t-teal-500" />
+            </div>
+          ) : artifacts.length === 0 ? (
+            <p className="py-4 text-sm text-slate-400">
+              No artifacts available for this session.
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-700/30">
+              {artifacts.map((artifact) => (
+                <div
+                  key={artifact.filename}
+                  className="flex items-center justify-between gap-4 py-2.5"
+                >
+                  <div className="flex min-w-0 items-center gap-3">
+                    <span className="truncate font-mono text-sm text-white">
+                      {artifact.filename}
+                    </span>
+                    <span className="rounded-full bg-slate-700/50 px-2 py-0.5 text-xs text-slate-300">
+                      {artifact.kind}
+                    </span>
+                  </div>
+                  <div className="flex flex-shrink-0 items-center gap-4">
+                    <span className="font-mono text-xs text-slate-400">
+                      {formatBytes(artifact.size_bytes)}
+                    </span>
+                    <button
+                      onClick={() => handleArtifactDownload(artifact.filename)}
+                      className="text-sm font-medium text-teal-400 transition-colors hover:text-teal-300"
+                      title={`Download ${artifact.filename}`}
+                    >
+                      <svg
+                        className="h-4 w-4"
+                        fill="none"
+                        viewBox="0 0 24 24"
+                        strokeWidth={2}
+                        stroke="currentColor"
+                      >
+                        <path
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3"
+                        />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       )}
     </div>
   );
