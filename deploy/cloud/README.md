@@ -102,3 +102,65 @@ dispatcher will drain whatever is already queued.
   (image pull + pod boot, a few minutes).
 - If a pod dies mid-job, the dispatcher recreates it once and resubmits
   before reporting the session as failed.
+
+## Grading from a workstation (no Jetson)
+
+When the Jetson (and its Redis/API/dispatcher stack) is down or you just have
+session dirs scp'd to a workstation (`data/sessions/<timestamp>/`), the
+standalone CLI drives the same cloud worker directly — no Redis, no
+PostgreSQL. It is also the test harness for the cloud image.
+
+Setup (once, same venv as offline grading):
+
+```bash
+./setup_offline.sh            # installs httpx + zstandard alongside the grader deps
+
+export RUNPOD_API_KEY=<your API key>
+export RUNPOD_IMAGE=<registry>/lap-trackr-grader-cloud:latest
+export RUNPOD_VOLUME_ID=<network volume id>
+```
+
+### Mode 1: RunPod-managed pod
+
+```bash
+./run_cloud.sh data/sessions/<session_dir> --dry-run   # validate bundle + plan first
+./run_cloud.sh data/sessions/<session_dir>
+```
+
+The CLI creates (or reuses) a pod named **`lap-trackr-grader-offline`** —
+deliberately a different name from the dispatcher's `lap-trackr-grader`, so
+workstation runs never fight the Jetson over the same pod. A fresh
+`WORKER_TOKEN` is generated per created pod and remembered in
+`~/.lap-trackr/cloud_pods.json` so later runs (or `--keep-pod`) can reuse it.
+Pods this CLI created are terminated when the run finishes; pre-existing
+pods (or `--keep-pod`) are left running — and keep billing until terminated.
+
+### Mode 2: direct worker URL (local cloud-image testing)
+
+Run the cloud image anywhere (e.g. locally) and point the CLI at it,
+skipping RunPod entirely:
+
+```bash
+docker run --rm -p 8000:8000 -e WORKER_TOKEN=secret \
+  <registry>/lap-trackr-grader-cloud:latest
+
+./run_cloud.sh data/sessions/<session_dir> --pod-url http://localhost:8000 --worker-token secret
+```
+
+### Legacy depth repack
+
+Old exports store depth as float16 for *every* frame (~8.5 GB per camera).
+The CLI detects these legacy archives and, by default, repacks them locally
+to the compact v1 format before upload — every `FRAME_SAMPLE_INTERVAL`-th
+frame plus the tip-init sample frames, uint16-millimetres + zstd — typically
+under 1 GB. The repacked file is a temp copy used for the upload only; the
+original archive is never modified. Control with `--repack/--no-repack` and
+`--repack-stride` (must match the grading sample interval).
+
+### Cost note
+
+Same economics as dispatcher-driven grading (≈ $0.34/hr for a Community
+RTX 4090, ~$0.25–0.50/session), but there is no idle-terminate loop: the CLI
+terminates its own pod at the end of the run. If you use `--keep-pod` or
+target a pre-existing pod, **you** are the idle-terminate loop — remember to
+kill the pod when done.

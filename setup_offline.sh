@@ -147,6 +147,8 @@ pip install \
     "sqlalchemy>=2.0,<3.0" \
     "psycopg2-binary>=2.9,<3.0" \
     "rich>=13.0" \
+    "httpx>=0.27,<1.0" \
+    "zstandard>=0.22,<1.0" \
     "einops" \
     "decord" \
     "pycocotools"
@@ -239,10 +241,17 @@ try:
 except ImportError:
     print('  SAM3: NOT installed')
 
+from importlib.metadata import version
+
 try:
-    import rich; print(f'  Rich {rich.__version__}')
+    import rich; print(f'  Rich {version(\"rich\")}')
 except ImportError:
     print('  Rich: NOT installed')
+
+try:
+    import httpx; print(f'  httpx {version(\"httpx\")} (cloud grading CLI)')
+except ImportError:
+    print('  httpx: NOT installed (cloud grading CLI unavailable)')
 "
 
 # ---------------------------------------------------------------------------
@@ -268,4 +277,7 @@ echo "     ./run_offline.sh data/sessions/<session_dir>"
 echo ""
 echo "  4. Or try SAM3 (auto-downloads checkpoint from HuggingFace):"
 echo "     ./run_offline.sh data/sessions/<session_dir> --segmentation-backend sam3"
+echo ""
+echo "  5. Or grade on a RunPod cloud GPU instead (no local models needed):"
+echo "     ./run_cloud.sh data/sessions/<session_dir>   # see deploy/cloud/README.md"
 echo ""
