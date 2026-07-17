@@ -1,25 +1,9 @@
 import React from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { getSessions, getSessionDuration, type Session } from "../api/client";
+import { getSessions, getSessionDuration, getDiskUsage } from "../api/client";
 import StatusBadge from "../components/StatusBadge";
-
-function formatDate(iso: string): string {
-  return new Date(iso).toLocaleDateString("en-US", {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
-function formatDuration(seconds: number | null): string {
-  if (seconds === null || seconds === undefined) return "--:--";
-  const mins = Math.floor(seconds / 60);
-  const secs = Math.floor(seconds % 60);
-  return `${mins}:${secs.toString().padStart(2, "0")}`;
-}
+import { formatDate, formatDuration, formatBytes } from "../utils/format";
 
 export default function Dashboard() {
   const navigate = useNavigate();
@@ -30,8 +14,20 @@ export default function Dashboard() {
     error,
   } = useQuery({
     queryKey: ["sessions"],
-    queryFn: getSessions,
+    queryFn: () => getSessions(),
   });
+
+  const { data: disk } = useQuery({
+    queryKey: ["system", "disk"],
+    queryFn: getDiskUsage,
+    refetchInterval: 60000,
+  });
+
+  const diskPercent =
+    disk && disk.total_bytes > 0
+      ? (disk.used_bytes / disk.total_bytes) * 100
+      : null;
+  const diskCritical = diskPercent !== null && diskPercent >= 90;
 
   const recentSessions = sessions?.slice(0, 5) ?? [];
 
@@ -87,6 +83,38 @@ export default function Dashboard() {
           </p>
         </div>
       </div>
+
+      {/* Disk usage gauge */}
+      {disk && diskPercent !== null && (
+        <div className="card py-4">
+          <div className="flex items-center justify-between text-sm">
+            <p className="font-medium text-slate-400">Disk Usage</p>
+            <p className={diskCritical ? "font-medium text-red-400" : "text-slate-400"}>
+              {formatBytes(disk.used_bytes)} of {formatBytes(disk.total_bytes)} used
+              ({diskPercent.toFixed(0)}%)
+            </p>
+          </div>
+          <div className="mt-2 h-2.5 w-full overflow-hidden rounded-full bg-slate-700">
+            <div
+              className={`h-full rounded-full transition-all duration-300 ${
+                diskCritical ? "bg-red-500" : "bg-teal-500"
+              }`}
+              style={{ width: `${Math.min(diskPercent, 100)}%` }}
+            />
+          </div>
+          <div className="mt-2 flex items-center justify-between text-xs text-slate-500">
+            <span>{formatBytes(disk.free_bytes)} free</span>
+            <span>
+              {disk.session_count} session{disk.session_count === 1 ? "" : "s"} on disk
+            </span>
+          </div>
+          {diskCritical && (
+            <p className="mt-2 text-xs text-red-400">
+              Disk is nearly full — delete or export old sessions to free space.
+            </p>
+          )}
+        </div>
+      )}
 
       {/* Recent sessions */}
       <div className="card">

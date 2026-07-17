@@ -10,6 +10,8 @@ import LiveView from "./pages/LiveView";
 import SessionList from "./pages/SessionList";
 import SessionDetail from "./pages/SessionDetail";
 import TipInitPage from "./pages/TipInitPage";
+import ProgressPage from "./pages/ProgressPage";
+import TraineesPage from "./pages/TraineesPage";
 import ModelsPage from "./pages/ModelsPage";
 import HealthPage from "./pages/HealthPage";
 import ConfigPage from "./pages/ConfigPage";
@@ -57,8 +59,9 @@ export default function App() {
   return (
     <ErrorBoundary>
     <QueryClientProvider client={queryClient}>
-      <AuthProvider>
-        <BrowserRouter>
+      {/* AuthProvider is inside BrowserRouter so it can navigate on 401 */}
+      <BrowserRouter>
+        <AuthProvider>
           <Routes>
             {/* Public route */}
             <Route path="/login" element={<LoginPage />} />
@@ -76,6 +79,23 @@ export default function App() {
               <Route path="/sessions" element={<SessionList />} />
               <Route path="/sessions/:id" element={<SessionDetail />} />
               <Route path="/sessions/:id/init" element={<TipInitPage />} />
+              <Route path="/progress" element={<ProgressPage />} />
+              <Route
+                path="/trainees"
+                element={
+                  <ProtectedRoute allowedRoles={["instructor"]}>
+                    <TraineesPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/trainees/:userId/progress"
+                element={
+                  <ProtectedRoute allowedRoles={["instructor"]}>
+                    <ProgressPage />
+                  </ProtectedRoute>
+                }
+              />
               <Route path="/models" element={<ModelsPage />} />
               <Route path="/config" element={<ConfigPage />} />
               <Route path="/health" element={<HealthPage />} />
@@ -84,8 +104,8 @@ export default function App() {
             {/* Fallback */}
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
-        </BrowserRouter>
-      </AuthProvider>
+        </AuthProvider>
+      </BrowserRouter>
     </QueryClientProvider>
     </ErrorBoundary>
   );

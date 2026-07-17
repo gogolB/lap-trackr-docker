@@ -6,10 +6,14 @@ sampling every Nth frame to keep processing tractable.
 
 from __future__ import annotations
 
+import io
 import json
 import logging
+import weakref
+import zipfile
+from collections import OrderedDict
 from pathlib import Path
-from typing import Callable, List, Tuple
+from typing import Callable, Iterator, List, Tuple
 
 import numpy as np
 
@@ -167,6 +171,128 @@ def load_svo2(
 
 
 # ---------------------------------------------------------------------------
+# Depth archive reading (both compact-v1 and legacy formats)
+# ---------------------------------------------------------------------------
+
+class _DepthArchive:
+    """Reader for ``{cam}_depth.npz`` archives, supporting both on-disk formats.
+
+    Compact format (version 1, written by :mod:`app.exporter`): a ZIP_STORED
+    zipfile with ``frame_{idx:06d}.npy.zst`` entries -- ``np.save`` bytes of a
+    uint16 millimetres array compressed with zstandard, where 0 means invalid
+    depth -- plus a ``meta.json`` entry recording the export stride and the
+    extra tip-init frames stored off-stride.
+
+    Legacy format: a plain ``np.savez``-style zip of float16 ``.npy`` entries
+    (``frame_{idx:06d}``) for every frame, with no ``meta.json``.
+
+    ``read_frame`` returns float32 metres with NaN for invalid depth in both
+    cases.
+    """
+
+    def __init__(self, npz_path: Path | str) -> None:
+        self.path = Path(npz_path)
+        self._zip = zipfile.ZipFile(str(npz_path), mode="r")
+        self._names = set(self._zip.namelist())
+        self.meta: dict | None = None
+        if "meta.json" in self._names:
+            try:
+                self.meta = json.loads(self._zip.read("meta.json"))
+            except Exception:
+                logger.warning(
+                    "Failed to parse meta.json in %s; treating as legacy archive",
+                    npz_path,
+                    exc_info=True,
+                )
+        self.is_compact = self.meta is not None
+        self.stride: int | None = (
+            max(int(self.meta.get("stride", 1)), 1) if self.is_compact else None
+        )
+        self.extra_frames: set[int] = (
+            {int(i) for i in self.meta.get("extra_frames", [])} if self.is_compact else set()
+        )
+
+    def close(self) -> None:
+        self._zip.close()
+
+    def __enter__(self) -> "_DepthArchive":
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
+
+    def read_frame(self, frame_idx: int) -> np.ndarray | None:
+        """Return the depth map for *frame_idx* as float32 metres, or None if absent."""
+        if self.is_compact:
+            name = f"frame_{frame_idx:06d}.npy.zst"
+            if name not in self._names:
+                return None
+            try:
+                import zstandard
+            except ImportError as exc:
+                raise RuntimeError(
+                    f"Depth archive {self.path} uses the zstd-compressed format but "
+                    "the 'zstandard' package is not installed (pip install zstandard)"
+                ) from exc
+            raw = zstandard.ZstdDecompressor().decompress(self._zip.read(name))
+            mm = np.load(io.BytesIO(raw), allow_pickle=False)
+            depth = mm.astype(np.float32) / 1000.0
+            depth[mm == 0] = np.nan  # 0 encodes invalid depth
+            return depth
+
+        name = f"frame_{frame_idx:06d}.npy"
+        if name not in self._names:
+            return None
+        arr = np.load(io.BytesIO(self._zip.read(name)), allow_pickle=False)
+        return arr.astype(np.float32)
+
+    def first_frame_shape(self) -> tuple[int, int] | None:
+        """Shape of the first stored frame (for zero-fill fallbacks)."""
+        for name in sorted(self._names):
+            if not name.startswith("frame_"):
+                continue
+            try:
+                frame_idx = int(name[len("frame_"):].split(".")[0])
+            except ValueError:
+                continue
+            arr = self.read_frame(frame_idx)
+            if arr is not None:
+                return arr.shape[:2]
+        return None
+
+    def validate_requested(self, sample_interval: int | None, requested_indices) -> None:
+        """Check that the requested frames are present in a compact archive.
+
+        Compact archives only store every ``stride``-th frame plus
+        ``extra_frames``; raise a clear error when the caller asks for frames
+        outside that contract. No-op for legacy archives (they store every
+        frame).
+        """
+        if not self.is_compact:
+            return
+        stride = self.stride or 1
+        if sample_interval is not None and sample_interval % stride != 0:
+            raise ValueError(
+                f"Depth archive {self.path} stores every {stride}th frame "
+                f"(stride={stride}), but sample_interval={sample_interval} was "
+                "requested; the sample interval must be equal to or a multiple "
+                "of the stored stride. Re-export the session or adjust "
+                "FRAME_SAMPLE_INTERVAL."
+            )
+        missing = sorted(
+            int(i) for i in (requested_indices or ())
+            if i % stride != 0 and i not in self.extra_frames
+        )
+        if missing:
+            raise ValueError(
+                f"Depth archive {self.path} (stride={stride}, "
+                f"extra_frames={sorted(self.extra_frames)}) has no depth for "
+                f"requested frames {missing}; only frames on the stride or in "
+                "extra_frames are stored. Re-export the session to include them."
+            )
+
+
+# ---------------------------------------------------------------------------
 # Fallback: load from exported MP4 + NPZ files
 # ---------------------------------------------------------------------------
 
@@ -226,7 +352,7 @@ def _try_load_from_exports(
         logger.warning("Failed to open MP4 %s", mp4_path)
         return None
 
-    depth_data = None
+    depth_archive: _DepthArchive | None = None
     try:
         fps = cap.get(cv2.CAP_PROP_FPS)
         if fps <= 0:
@@ -235,14 +361,12 @@ def _try_load_from_exports(
         if total_frames <= 0:
             total_frames = 0
 
-        # Load depth arrays (deferred when load_depth=False)
-        if load_depth:
-            depth_data = np.load(str(npz_path))
-            depth_keys = sorted(depth_data.files)
-        else:
-            depth_keys = []
-
         _extra = extra_frames or set()
+
+        # Open the depth archive (deferred when load_depth=False)
+        if load_depth:
+            depth_archive = _DepthArchive(npz_path)
+            depth_archive.validate_requested(sample_interval, _extra)
 
         frames: list[np.ndarray] = []
         depth_maps: list[np.ndarray] = []
@@ -257,13 +381,14 @@ def _try_load_from_exports(
             if frame_idx % sample_interval == 0 or frame_idx in _extra:
                 frame = bgr.copy()
 
-                if load_depth and depth_data is not None:
-                    key = f"frame_{frame_idx:06d}"
-                    if key in depth_data:
-                        depth = depth_data[key].astype(np.float32)
-                    elif frame_idx < len(depth_keys):
-                        depth = depth_data[depth_keys[frame_idx]].astype(np.float32)
-                    else:
+                if depth_archive is not None:
+                    depth = depth_archive.read_frame(frame_idx)
+                    if depth is None:
+                        logger.warning(
+                            "Depth archive %s has no entry for frame %d; using zeros",
+                            npz_path,
+                            frame_idx,
+                        )
                         h, w = bgr.shape[:2]
                         depth = np.zeros((h, w), dtype=np.float32)
                 else:
@@ -298,8 +423,8 @@ def _try_load_from_exports(
         return frames, depth_maps, fps, original_indices
     finally:
         cap.release()
-        if depth_data is not None:
-            depth_data.close()
+        if depth_archive is not None:
+            depth_archive.close()
 
 
 def load_frames_list(
@@ -326,19 +451,136 @@ def load_frames_list(
 
 
 # ---------------------------------------------------------------------------
-# Deferred depth loading
+# Deferred (lazy) depth loading
 # ---------------------------------------------------------------------------
+
+class LazyDepthSequence:
+    """Read-only, list-like lazy view over a session's depth archive.
+
+    The pose-estimation consumers (``pose_estimator``, ``fusion``, Pass 4)
+    only ever ``len()``, index and iterate depth maps sequentially, sampling
+    a handful of tip pixels per frame -- so materializing every float32 map
+    (~8 MB/frame at 1080p, ~11 GB/camera for a 4-minute session) is wasted
+    RAM.  This sequence decodes *position -> float32 metres* on access from
+    the underlying :class:`_DepthArchive` (compact zstd or legacy) and keeps
+    only a small LRU cache of decoded maps.
+
+    Supports ``len()``, integer indexing (including negative), slicing and
+    iteration, mirroring the eager ``list[np.ndarray]`` it replaces.  Frames
+    missing from the archive decode to zeros with a warning, exactly like the
+    old eager loader.  ``close()`` releases the archive file handle
+    (``clear()`` is an alias so pipeline code can free eager lists and lazy
+    sequences uniformly); a weakref finalizer closes the handle on garbage
+    collection as a backstop.  Access after close raises ``ValueError``.
+    """
+
+    def __init__(
+        self,
+        npz_path: Path | str,
+        original_indices: list[int],
+        transform: dict | None = None,
+        exports_transformed: bool = True,
+        cache_size: int = 4,
+    ) -> None:
+        self._archive = _DepthArchive(npz_path)
+        try:
+            self._archive.validate_requested(None, original_indices)
+        except Exception:
+            self._archive.close()
+            raise
+        self._indices = [int(i) for i in original_indices]
+        self._transform = transform
+        self._exports_transformed = exports_transformed
+        self._cache: OrderedDict[int, np.ndarray] = OrderedDict()
+        self._cache_size = max(int(cache_size), 1)
+        self._fallback_shape: tuple[int, int] | None = None
+        self._warned_missing: set[int] = set()
+        self._closed = False
+        # Backstop: close the zipfile handle if the sequence is GC'd without
+        # an explicit close()/clear().  zipfile.close() is idempotent.
+        self._finalizer = weakref.finalize(self, self._archive.close)
+
+    def __len__(self) -> int:
+        return len(self._indices)
+
+    def __getitem__(self, key: int | slice) -> np.ndarray | list[np.ndarray]:
+        if isinstance(key, slice):
+            return [self._get(i) for i in range(*key.indices(len(self._indices)))]
+        position = int(key)
+        if position < 0:
+            position += len(self._indices)
+        if not 0 <= position < len(self._indices):
+            raise IndexError("depth frame index out of range")
+        return self._get(position)
+
+    def __iter__(self) -> Iterator[np.ndarray]:
+        for position in range(len(self._indices)):
+            yield self._get(position)
+
+    def _get(self, position: int) -> np.ndarray:
+        if self._closed:
+            raise ValueError(f"Depth archive {self._archive.path} is closed")
+
+        cached = self._cache.get(position)
+        if cached is not None:
+            self._cache.move_to_end(position)
+            return cached
+
+        frame_idx = self._indices[position]
+        depth = self._archive.read_frame(frame_idx)
+        if depth is None:
+            if frame_idx not in self._warned_missing:
+                self._warned_missing.add(frame_idx)
+                logger.warning(
+                    "Depth archive %s has no entry for frame %d; using zeros",
+                    self._archive.path,
+                    frame_idx,
+                )
+            if self._fallback_shape is None:
+                self._fallback_shape = self._archive.first_frame_shape() or (720, 1280)
+            depth = np.zeros(self._fallback_shape, dtype=np.float32)
+        elif self._fallback_shape is None:
+            self._fallback_shape = depth.shape[:2]
+
+        if not self._exports_transformed and self._transform is not None:
+            depth = apply_transforms(depth, self._transform)
+
+        self._cache[position] = depth
+        if len(self._cache) > self._cache_size:
+            self._cache.popitem(last=False)
+        return depth
+
+    def close(self) -> None:
+        """Release the archive handle and drop any cached maps."""
+        self._closed = True
+        self._cache.clear()
+        self._finalizer()
+
+    def clear(self) -> None:
+        """Alias for :meth:`close` matching ``list.clear()``, so the
+        pipelines can free eager lists and lazy sequences the same way."""
+        self.close()
+
+    def __enter__(self) -> "LazyDepthSequence":
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
+
 
 def load_depth_maps(
     svo_path: str,
     original_indices: list[int],
     camera_config: dict | None = None,
     on_progress: Callable[[int, int], None] | None = None,
-) -> list[np.ndarray]:
-    """Load depth maps for previously-loaded frames (deferred depth loading).
+) -> LazyDepthSequence | list[np.ndarray]:
+    """Open depth maps for previously-loaded frames (deferred depth loading).
 
-    Reads the NPZ depth export file and returns float32 depth arrays
-    corresponding to the given *original_indices*.
+    Returns a :class:`LazyDepthSequence` aligned with *original_indices* --
+    a read-only, list-like view that decodes float32-metre maps from the NPZ
+    depth export on access, so a session's full depth never materializes in
+    RAM.  Returns ``[]`` when no depth archive exists on disk.  Callers
+    should ``close()``/``clear()`` the sequence when finished with it.
     """
     session_dir = Path(svo_path).parent
     cam_name = Path(svo_path).stem
@@ -358,41 +600,20 @@ def load_depth_maps(
         logger.warning("No depth file found at %s", npz_path)
         return []
 
-    logger.info("Loading %d depth maps from %s", len(original_indices), npz_path)
-
-    depth_data = np.load(str(npz_path))
-    try:
-        depth_keys = sorted(depth_data.files)
-        depth_maps: list[np.ndarray] = []
-        total = len(original_indices)
-        fallback_shape: tuple[int, int] | None = None
-
-        for i, frame_idx in enumerate(original_indices):
-            key = f"frame_{frame_idx:06d}"
-            if key in depth_data:
-                depth = depth_data[key].astype(np.float32)
-            elif frame_idx < len(depth_keys):
-                depth = depth_data[depth_keys[frame_idx]].astype(np.float32)
-            else:
-                if fallback_shape is None:
-                    fallback_shape = (
-                        depth_data[depth_keys[0]].shape[:2]
-                        if depth_keys else (720, 1280)
-                    )
-                depth = np.zeros(fallback_shape, dtype=np.float32)
-
-            if not exports_transformed:
-                depth = apply_transforms(depth, transform)
-
-            depth_maps.append(depth)
-
-            if on_progress and ((i + 1) % 100 == 0 or i + 1 == total):
-                on_progress(i + 1, total)
-
-        logger.info("Loaded %d depth maps", len(depth_maps))
-        return depth_maps
-    finally:
-        depth_data.close()
+    depth_maps = LazyDepthSequence(
+        npz_path,
+        original_indices,
+        transform=transform,
+        exports_transformed=exports_transformed,
+    )
+    logger.info(
+        "Opened lazy depth archive %s (%d frames, decoded on access)",
+        npz_path,
+        len(depth_maps),
+    )
+    if on_progress:
+        on_progress(len(original_indices), max(len(original_indices), 1))
+    return depth_maps
 
 
 # ---------------------------------------------------------------------------

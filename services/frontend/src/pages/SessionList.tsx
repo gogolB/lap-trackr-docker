@@ -3,23 +3,7 @@ import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { getSessions, getSessionDuration, downloadSession } from "../api/client";
 import StatusBadge from "../components/StatusBadge";
-
-function formatDate(iso: string): string {
-  return new Date(iso).toLocaleDateString("en-US", {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
-function formatDuration(seconds: number | null): string {
-  if (seconds === null || seconds === undefined) return "--:--";
-  const mins = Math.floor(seconds / 60);
-  const secs = Math.floor(seconds % 60);
-  return `${mins}:${secs.toString().padStart(2, "0")}`;
-}
+import { formatDate, formatDuration } from "../utils/format";
 
 export default function SessionList() {
   const handleDownload = async (id: string) => {
@@ -36,7 +20,7 @@ export default function SessionList() {
     error,
   } = useQuery({
     queryKey: ["sessions"],
-    queryFn: getSessions,
+    queryFn: () => getSessions(),
     refetchInterval: 10000,
   });
 

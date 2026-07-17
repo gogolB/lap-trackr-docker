@@ -109,6 +109,7 @@ grading_results_table = Table(
     Column("completed_at", DateTime(timezone=True), nullable=True),
     Column("error", Text, nullable=True),
     Column("warnings", JSONB, nullable=True),
+    Column("grading_mode", String(32), nullable=True),
 )
 
 camera_config_table = Table(
@@ -213,12 +214,22 @@ def get_camera_config() -> dict[str, Any] | None:
     }
 
 
-def save_results(session_id: str, results: dict[str, Any]) -> None:
+def save_results(
+    session_id: str,
+    results: dict[str, Any],
+    grading_mode: str | None = None,
+) -> None:
     """Persist grading results to the database and as JSON files.
 
     * Upserts a row in ``grading_results``.
     * Writes ``metrics.json`` and ``poses.json`` under the session's
       results directory at ``<DATA_DIR>/results/<session_id>/``.
+
+    ``grading_mode`` labels the row ("local_degraded" for the v1 preview
+    pipeline, NULL for the authoritative local v2 pipeline).  Mirrors the
+    precedence guard in the API's /internal results ingest: a successful
+    ``cloud_full`` row is never overwritten by a non-cloud_full result, and
+    in that case ``metrics.json``/``poses.json`` are left untouched too.
     """
 
     metrics: dict = results.get("metrics", {})
@@ -247,6 +258,23 @@ def save_results(session_id: str, results: dict[str, Any]) -> None:
             )
         ).first()
 
+        # Precedence guard (mirrors routers/internal.py): authoritative
+        # cloud_full results are never overwritten by degraded/local ones.
+        # The session stays graded; only the metric/file overwrite is skipped.
+        if (
+            existing is not None
+            and existing.grading_mode == "cloud_full"
+            and existing.error is None
+            and grading_mode != "cloud_full"
+        ):
+            logger.info(
+                "Session %s: authoritative cloud_full results already exist; "
+                "skipping %s result write",
+                session_id,
+                grading_mode or "local",
+            )
+            return
+
         values = {
             "session_id": session_id,
             "workspace_volume": metrics.get("workspace_volume"),
@@ -258,6 +286,7 @@ def save_results(session_id: str, results: dict[str, Any]) -> None:
             "completed_at": now,
             "error": None,
             "warnings": warnings or None,
+            "grading_mode": grading_mode,
         }
 
         if existing is not None:

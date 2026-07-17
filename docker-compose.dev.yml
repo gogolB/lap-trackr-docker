@@ -18,7 +18,10 @@ services:
       CALIBRATION_DIR: ${CALIBRATION_DIR:-/data/calibration}
     volumes:
       - /data:/data
-    # No privileged, runtime, or device mounts needed
+    # No privileged, runtime, or device mounts needed.
+    # The prod file maps /dev/video* nodes which do not exist on dev
+    # machines; reset the inherited list so the mock camera can start.
+    devices: !reset []
 
   grader:
     build:

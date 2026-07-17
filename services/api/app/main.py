@@ -9,13 +9,14 @@ from alembic import command
 from alembic.config import Config
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import inspect, select, text, update
+from sqlalchemy import func, inspect, select, text, update
 
 from app.core.config import settings
 from app.core.database import async_session, engine
+from app.core.redis import create_redis_client
 from app.model_registry import MODEL_CATALOG
 from app.models.models import Base, MLModel, ModelStatus, Session, SessionStatus
-from app.routers import auth, calibration, camera_config, health, models, results, sessions, tip_init
+from app.routers import auth, calibration, camera_config, health, internal, models, results, sessions, station, system, tip_init, trends, users
 
 logger = logging.getLogger("api.startup")
 
@@ -115,6 +116,21 @@ async def _seed_model_registry() -> None:
         len(MODEL_CATALOG),
         removed,
     )
+
+
+async def _reset_interrupted_downloads() -> None:
+    """Mark models left in 'downloading' by a previous run as failed."""
+    async with async_session() as db:
+        result = await db.execute(
+            update(MLModel)
+            .where(MLModel.status == ModelStatus.downloading)
+            .values(status=ModelStatus.failed)
+            .returning(MLModel.slug)
+        )
+        stuck = result.scalars().all()
+        await db.commit()
+    for slug in stuck:
+        logger.warning("Model %s: interrupted download reset to failed", slug)
 
 
 def _delete_catalog_model_files(file_path: str | None) -> None:
@@ -226,14 +242,16 @@ async def _initialize_schema() -> None:
 async def _sweep_stale_sessions() -> None:
     """Reset sessions stuck in exporting/grading for too long."""
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=STALE_TIMEOUT_MINUTES)
+    # Prefer job_started_at; fall back to stopped_at for legacy rows without it.
+    job_marker = func.coalesce(Session.job_started_at, Session.stopped_at)
     async with async_session() as db:
         # Stuck exporting -> export_failed
         result = await db.execute(
             update(Session)
             .where(
                 Session.status == SessionStatus.exporting,
-                Session.stopped_at.isnot(None),
-                Session.stopped_at < cutoff,
+                job_marker.isnot(None),
+                job_marker < cutoff,
             )
             .values(status=SessionStatus.export_failed)
             .returning(Session.id)
@@ -247,8 +265,8 @@ async def _sweep_stale_sessions() -> None:
             update(Session)
             .where(
                 Session.status == SessionStatus.grading,
-                Session.stopped_at.isnot(None),
-                Session.stopped_at < cutoff,
+                job_marker.isnot(None),
+                job_marker < cutoff,
             )
             .values(status=SessionStatus.failed)
             .returning(Session.id)
@@ -305,7 +323,9 @@ async def lifespan(app: FastAPI):
         raise SystemExit(1)
     await _initialize_schema()
     await _seed_model_registry()
+    await _reset_interrupted_downloads()
     await _sweep_stale_sessions()
+    app.state.redis = create_redis_client()
     sweep_task = asyncio.create_task(_periodic_sweep())
     camera_config_task = asyncio.create_task(_apply_saved_camera_config_on_startup())
     yield
@@ -319,6 +339,7 @@ async def lifespan(app: FastAPI):
         await sweep_task
     except asyncio.CancelledError:
         pass
+    await app.state.redis.aclose()
     await engine.dispose()
 
 
@@ -341,13 +362,18 @@ app.add_middleware(
 )
 
 app.include_router(auth.router)
+app.include_router(users.router)
 app.include_router(sessions.router)
 app.include_router(results.router)
+app.include_router(trends.router)
 app.include_router(models.router)
 app.include_router(calibration.router)
 app.include_router(camera_config.router)
 app.include_router(tip_init.router)
+app.include_router(internal.router)
+app.include_router(station.router)
 app.include_router(health.router)
+app.include_router(system.router)
 
 
 @app.get("/health")

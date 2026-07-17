@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import glob
 import os
+import shutil
 import threading
 import time
 
@@ -8,6 +10,11 @@ import cv2
 import pyzed.sl as sl
 
 from app.config import config
+
+# Sentinel file written to the session dir while a recording is active.
+# If it survives a service restart, the recording never stopped cleanly
+# (OOM-kill, docker restart, ...) and the SVO2 files are likely corrupted.
+RECORDING_LOCK_FILENAME = ".recording_lock"
 
 
 class CameraManager:
@@ -17,6 +24,23 @@ class CameraManager:
     opening/closing, SVO2 recording with a background grab thread, and
     single-frame retrieval for MJPEG streaming.
     """
+
+    # ZED SDK error codes that indicate an SVO recording/disk failure rather
+    # than a camera disconnect. Resolved via getattr so this works across SDK
+    # versions that may not define every code.
+    _RECORDING_ERROR_CODES = frozenset(
+        code
+        for code in (
+            getattr(sl.ERROR_CODE, name, None)
+            for name in (
+                "SVO_RECORDING_ERROR",
+                "SVO_UNSUPPORTED_COMPRESSION",
+                "NOT_ENOUGH_DISK_SPACE",
+                "DRIVE_NOT_ENOUGH_SPACE",
+            )
+        )
+        if code is not None
+    )
 
     def __init__(self) -> None:
         self.cameras: dict[str, sl.Camera] = {}
@@ -76,6 +100,11 @@ class CameraManager:
         # Background retry loop for cameras that were not ready at startup.
         self._open_retry_thread: threading.Thread | None = None
         self._open_retry_stop_event = threading.Event()
+
+        # Recording crash-safety state
+        self._active_session_dir: str | None = None
+        self._recording_error: str | None = None
+        self.corrupted_recordings: list[str] = []
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -226,6 +255,9 @@ class CameraManager:
             raise RuntimeError("No cameras are open")
 
         os.makedirs(session_dir, exist_ok=True)
+        self._check_free_disk(session_dir)
+        self._recording_error = None
+        self._write_recording_lock(session_dir)
 
         paths: dict[str, str] = {}
         started: list[str] = []
@@ -239,6 +271,7 @@ class CameraManager:
                 # Roll back cameras that already started.
                 for prev_name in started:
                     self.cameras[prev_name].disable_recording()
+                self._remove_recording_lock()
                 raise RuntimeError(
                     f"Failed to start recording on {name}: {err}"
                 )
@@ -254,6 +287,63 @@ class CameraManager:
         self._stop_grab_thread()
         self._disable_all_recording()
         self.recording = False
+        self._remove_recording_lock()
+
+    def scan_for_orphaned_recordings(self) -> list[str]:
+        """Find ``.recording_lock`` sentinels left behind by a crashed recording.
+
+        Called at service startup. A sentinel that still exists means a
+        previous recording never stopped cleanly, so the SVO2 files in that
+        session dir were never flushed and are likely corrupted. The affected
+        session dirs are logged at ERROR and surfaced via ``status()`` as
+        ``corrupted_recordings``. Sentinels are left in place so the problem
+        stays visible until the session is cleaned up.
+        """
+        corrupted: set[str] = set()
+        # Session dirs live a couple of levels below DATA_DIR; a bounded glob
+        # avoids walking large model/database trees under /data.
+        for depth in range(4):
+            pattern = os.path.join(
+                config.DATA_DIR, *(["*"] * depth), RECORDING_LOCK_FILENAME
+            )
+            for lock_path in glob.glob(pattern):
+                corrupted.add(os.path.dirname(lock_path))
+        for session_dir in sorted(corrupted):
+            print(
+                f"[camera_manager] ERROR: orphaned recording lock in "
+                f"{session_dir} -- a previous recording did not stop cleanly, "
+                f"SVO2 files there are likely corrupted"
+            )
+        self.corrupted_recordings = sorted(corrupted)
+        return self.corrupted_recordings
+
+    def _check_free_disk(self, session_dir: str) -> None:
+        """Refuse to record when the session dir filesystem is nearly full."""
+        free_gb = shutil.disk_usage(session_dir).free / (1024 ** 3)
+        if free_gb < config.MIN_FREE_DISK_GB:
+            raise RuntimeError(
+                f"Refusing to start recording: only {free_gb:.1f} GB free on "
+                f"{session_dir}, minimum is {config.MIN_FREE_DISK_GB:g} GB "
+                f"(set MIN_FREE_DISK_GB to change)"
+            )
+
+    def _write_recording_lock(self, session_dir: str) -> None:
+        lock_path = os.path.join(session_dir, RECORDING_LOCK_FILENAME)
+        with open(lock_path, "w") as f:
+            f.write(f"started={time.time()}\n")
+        self._active_session_dir = session_dir
+
+    def _remove_recording_lock(self) -> None:
+        if self._active_session_dir is None:
+            return
+        lock_path = os.path.join(self._active_session_dir, RECORDING_LOCK_FILENAME)
+        try:
+            os.remove(lock_path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print(f"[camera_manager] Warning: could not remove {lock_path}: {exc}")
+        self._active_session_dir = None
 
     # ------------------------------------------------------------------
     # Background grab thread (feeds the SVO2 recorder)
@@ -323,9 +413,15 @@ class CameraManager:
                 if image is None:
                     continue
                 with lock:
-                    if cam.grab(runtime) == sl.ERROR_CODE.SUCCESS:
+                    err = cam.grab(runtime)
+                    if err == sl.ERROR_CODE.SUCCESS:
                         cam.retrieve_image(image, sl.VIEW.LEFT)
                         error_counts[name] = 0
+                    elif self.recording and err in self._RECORDING_ERROR_CODES:
+                        # SVO write failure (disk full, invalid file, ...):
+                        # distinct from a camera disconnect -- stop now.
+                        self._handle_recording_error(name, err)
+                        return
                     else:
                         count = error_counts.get(name, 0) + 1
                         error_counts[name] = count
@@ -339,6 +435,27 @@ class CameraManager:
             # The ZED grab() itself blocks until the next frame is ready,
             # so this sleep is mainly a safety net.
             time.sleep(0.001)
+
+    def _handle_recording_error(self, name: str, err: "sl.ERROR_CODE") -> None:
+        """Stop recording immediately after an SVO recording/disk error.
+
+        Runs on the grab thread, so it must not join the grab thread the way
+        ``stop_recording()`` would; it disables recording directly instead.
+        The session dir is marked corrupted and its ``.recording_lock``
+        sentinel is left in place, since the SVO2 files may be truncated.
+        """
+        message = f"Recording error on {name}: {err}"
+        print(f"[camera_manager] ERROR: {message} -- stopping recording")
+        self._recording_error = message
+        self._grab_stop_event.set()
+        self._disable_all_recording()
+        self.recording = False
+        if (
+            self._active_session_dir is not None
+            and self._active_session_dir not in self.corrupted_recordings
+        ):
+            self.corrupted_recordings.append(self._active_session_dir)
+        self._active_session_dir = None
 
     # ------------------------------------------------------------------
     # Frame retrieval (MJPEG streaming)
@@ -503,6 +620,8 @@ class CameraManager:
             }
         return {
             "recording": self.recording,
+            "recording_error": self._recording_error,
+            "corrupted_recordings": list(self.corrupted_recordings),
             "cameras": cameras_info,
         }
 

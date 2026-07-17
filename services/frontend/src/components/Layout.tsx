@@ -12,14 +12,20 @@ export default function Layout() {
     navigate("/login");
   };
 
-  const navLinks = [
+  const allNavLinks: { to: string; label: string; roles?: string[] }[] = [
     { to: "/", label: "Dashboard" },
     { to: "/live", label: "Live View" },
     { to: "/sessions", label: "Sessions" },
+    { to: "/progress", label: "Progress" },
+    { to: "/trainees", label: "Trainees", roles: ["instructor"] },
     { to: "/models", label: "Models" },
     { to: "/config", label: "Config" },
     { to: "/health", label: "Health" },
   ];
+
+  const navLinks = allNavLinks.filter(
+    (link) => !link.roles || (user?.role && link.roles.includes(user.role))
+  );
 
   return (
     <div className="flex h-full flex-col">

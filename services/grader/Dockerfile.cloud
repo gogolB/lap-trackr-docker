@@ -1,0 +1,50 @@
+# x86_64 cloud grading image for RunPod GPU pods.
+#
+# Runs app.cloud_server (see that module's docstring): an HTTP job server the
+# Jetson-side dispatcher uploads artifact bundles to.  No ZED SDK / pyzed --
+# the v2 pipeline grades exported MP4+NPZ artifacts and every pyzed import in
+# the app is lazy (svo_loader/exporter import it inside functions only).
+#
+# Model weights are NOT baked in: they live on a RunPod network volume
+# mounted at /runpod-volume (override the *_MODEL_PATH envs to relocate).
+#
+# Build (on an x86_64 machine, or with --platform linux/amd64):
+#   docker build -f Dockerfile.cloud -t <registry>/lap-trackr-grader-cloud:latest .
+
+FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
+
+WORKDIR /opt/grader
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        ffmpeg \
+        gcc \
+        git \
+        libglib2.0-0 \
+        libgomp1 \
+        python3.10 \
+        python3.10-dev \
+        python3-pip \
+    && rm -rf /var/lib/apt/lists/*
+
+# CUDA torch first so the SAM2/CoTracker installs below see it and pip does
+# not pull a CPU wheel as a transitive dependency.
+RUN pip3 install --no-cache-dir --upgrade pip && \
+    pip3 install --no-cache-dir torch torchvision \
+        --index-url https://download.pytorch.org/whl/cu124
+
+COPY requirements.grader.txt .
+RUN pip3 install --no-cache-dir -r requirements.grader.txt && \
+    pip3 install --no-cache-dir "fastapi>=0.110,<1.0" "uvicorn[standard]>=0.29,<1.0" "python-multipart>=0.0.9,<1.0"
+
+COPY app/ app/
+
+ENV PYTHONUNBUFFERED=1 \
+    WORKSPACE_DIR=/workspace/jobs \
+    SAM2_MODEL_PATH=/runpod-volume/models/sam2/sam2.1_hiera_large.pt \
+    SAM2_CONFIG_PATH=configs/sam2.1/sam2.1_hiera_l.yaml \
+    _COTRACKER_MODEL_PATH=/runpod-volume/models/cotracker/scaled_offline.pth
+
+EXPOSE 8000
+
+CMD ["uvicorn", "app.cloud_server:app", "--host", "0.0.0.0", "--port", "8000"]

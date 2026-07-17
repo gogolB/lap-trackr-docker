@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Callable
+from typing import Callable, Sequence
 
 import numpy as np
 
@@ -45,7 +45,7 @@ _CROSS_CAM_AGREE_THRESHOLD = 0.050  # 50 mm
 def _backproject(
     x: float,
     y: float,
-    depth_maps: list[np.ndarray],
+    depth_maps: Sequence[np.ndarray],
     frame_idx: int,
     fx: float,
     fy: float,

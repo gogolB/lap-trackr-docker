@@ -7,7 +7,7 @@ import logging
 from dataclasses import dataclass
 from math import hypot
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 
@@ -20,7 +20,7 @@ from app.exporter import _build_candidate_frame_indices
 from app.metrics import calculate_metrics
 from app.model_loader import get_backend
 from app.pose_estimator import estimate_poses, estimate_poses_dual
-from app.svo_loader import load_svo2
+from app.svo_loader import load_depth_maps, load_svo2
 from app.tracking_renderer import (
     render_tracking_video,
     write_detection_csv,
@@ -744,6 +744,25 @@ def _has_any_detections(detections: list[list[Detection]]) -> bool:
     return any(frame for frame in detections)
 
 
+def _pad_depth_maps(
+    depth_maps: Sequence[np.ndarray],
+    count: int,
+    frame_shape: tuple[int, int],
+) -> list[np.ndarray]:
+    """Return *depth_maps* as a list padded with NaN maps up to *count* entries.
+
+    Depth archives can be absent (e.g. sessions loaded through the synthetic
+    dev fallback), in which case ``load_depth_maps`` returns ``[]``; NaN maps
+    make pose estimation degrade to per-frame depth lookup misses instead of
+    a hard length-mismatch failure.  A ``LazyDepthSequence`` always covers
+    every sampled frame, so in practice only the empty-list case pads.
+    """
+    padded = list(depth_maps)
+    while len(padded) < count:
+        padded.append(np.full(frame_shape, np.nan, dtype=np.float32))
+    return padded
+
+
 def run_pipeline(job: dict, on_progress: ProgressCallback = None) -> dict[str, Any]:
     """Run the full grading pipeline on a session's SVO2 files.
 
@@ -760,6 +779,17 @@ def run_pipeline(job: dict, on_progress: ProgressCallback = None) -> dict[str, A
     -------
     dict
         ``{"metrics": {...}, "poses": [...]}``
+
+    Notes
+    -----
+    Memory strategy (mirrors :func:`run_v2_pipeline`): each camera's frames
+    are loaded without depth, fully processed (detection + render) and freed
+    before the other camera loads, and depth maps for the sampled frames are
+    only loaded just before 3D pose estimation.  This keeps the two cameras'
+    frames from ever being co-resident.  Depth is never materialized at all:
+    pose estimation reads a lazy per-frame view over the depth archive
+    (:class:`~app.svo_loader.LazyDepthSequence`), so peak RAM is the single
+    camera's frames and fits the Jetson AGX Orin's 32 GB at 1080p.
     """
 
     def _progress(stage: str, current: int, total: int, detail: str = "") -> None:
@@ -787,10 +817,10 @@ def run_pipeline(job: dict, on_progress: ProgressCallback = None) -> dict[str, A
     on_calibration = adjust_calibration(on_calibration, camera_config, "on_axis")
     off_calibration = adjust_calibration(off_calibration, camera_config, "off_axis")
 
-    # Stage 1 -- load SVO2 files and extract frames + depth maps.
+    # Stage 1 -- load on-axis frames (depth deferred until pose estimation).
     _progress("load_on_axis", 0, 1, "Opening on-axis recording")
     logger.info("Stage 1: Loading SVO2 from %s", on_axis_path)
-    frames, depth_maps, fps, _ = load_svo2(
+    frames, _, fps, on_frame_indices = load_svo2(
         on_axis_path,
         on_progress=lambda current, total: _progress(
             "load_on_axis",
@@ -799,31 +829,12 @@ def run_pipeline(job: dict, on_progress: ProgressCallback = None) -> dict[str, A
             "Loading on-axis frames",
         ),
         camera_config=camera_config,
+        load_depth=False,
     )
-    logger.info(
-        "  Loaded %d frames (%d depth maps) at %.1f fps",
-        len(frames),
-        len(depth_maps),
-        fps,
-    )
+    logger.info("  Loaded %d frames at %.1f fps", len(frames), fps)
     _progress("load_on_axis", 1, 1, f"Loaded {len(frames)} sampled frames")
 
-    _progress("load_off_axis", 0, 1, "Opening off-axis recording")
-    logger.info("Stage 1b: Loading off-axis SVO2 from %s", off_axis_path)
-    off_frames, off_depth, off_fps, _ = load_svo2(
-        off_axis_path,
-        on_progress=lambda current, total: _progress(
-            "load_off_axis",
-            current,
-            total,
-            "Loading off-axis frames",
-        ),
-        camera_config=camera_config,
-    )
-    logger.info("  Off-axis: %d frames at %.1f fps", len(off_frames), off_fps)
-    _progress("load_off_axis", 1, 1, f"Loaded {len(off_frames)} sampled frames")
-
-    # Stage 2 -- multi-pass 2D detection/tracking.
+    # Stage 2 -- multi-pass 2D detection/tracking (on-axis).
     logger.info("Stage 2: Running multi-pass 2D tracking")
 
     _progress("track_on_axis", 0, max(len(frames), 1), "CoTracker on-axis")
@@ -843,6 +854,157 @@ def run_pipeline(job: dict, on_progress: ProgressCallback = None) -> dict[str, A
     if tracker_warning:
         warnings.append(f"On-axis tracker: {tracker_warning}")
 
+    _progress("detect_on_axis_yolo", 0, max(len(frames), 1), "YOLO on-axis")
+    on_yolo_detections, on_yolo_warning = _run_backend_stage(
+        "yolo",
+        frames,
+        query_points=None,
+        on_progress=lambda current, total: _progress(
+            "detect_on_axis_yolo",
+            current,
+            total,
+            "YOLO on-axis",
+        ),
+    )
+    if on_yolo_warning:
+        warnings.append(f"On-axis YOLO: {on_yolo_warning}")
+
+    _progress("detect_on_axis_color", 0, max(len(frames), 1), "Color fallback on-axis")
+    on_color_detections = _detect_color_frames(
+        frames,
+        on_progress=lambda current, total: _progress(
+            "detect_on_axis_color",
+            current,
+            total,
+            "Color fallback on-axis",
+        ),
+    )
+    on_frame_shape = frames[0].shape[:2] if frames else (1, 1)
+    on_detections, on_merge_summary = _merge_detection_streams(
+        on_tracker_detections,
+        on_yolo_detections,
+        on_color_detections,
+        on_frame_shape,
+    )
+    logger.info("  On-axis merged detections summary: %s", on_merge_summary)
+    warnings.append(f"On-axis detection mix: {on_merge_summary}")
+
+    on_detections, on_refine_summary = _refine_detection_stream(
+        on_detections,
+        on_frame_shape,
+    )
+    logger.info("  On-axis refined detections summary: %s", on_refine_summary)
+    warnings.append(f"On-axis refinement: {on_refine_summary}")
+
+    tracking_videos: list[str] = []
+    tracking_csvs: list[str] = []
+
+    # Persist per-frame 2D detections for playback/reanalysis (on-axis).
+    try:
+        tracking_csvs.append(
+            write_detection_csv(
+                on_detections,
+                str(results_dir / "tracking_on_axis.csv"),
+                fps,
+                "on_axis",
+            )
+        )
+        if _has_any_detections(on_tracker_detections):
+            tracking_csvs.append(
+                write_detection_csv(
+                    on_tracker_detections,
+                    str(results_dir / "tracking_on_axis_cotracker.csv"),
+                    fps,
+                    "on_axis_cotracker",
+                )
+            )
+        if _has_any_detections(on_yolo_detections):
+            tracking_csvs.append(
+                write_detection_csv(
+                    on_yolo_detections,
+                    str(results_dir / "tracking_on_axis_yolo.csv"),
+                    fps,
+                    "on_axis_yolo",
+                )
+            )
+        if _has_any_detections(on_color_detections):
+            tracking_csvs.append(
+                write_detection_csv(
+                    on_color_detections,
+                    str(results_dir / "tracking_on_axis_color.csv"),
+                    fps,
+                    "on_axis_color",
+                )
+            )
+    except Exception as exc:
+        logger.warning("Failed to write tracking CSVs: %s", exc)
+        warnings.append(f"Tracking CSV export failed: {exc}")
+
+    # Stage 3 -- render tracking overlay video (per camera, right after that
+    # camera's detections, so its frames can be freed before the next load).
+    def _render_tracking(
+        stage_key: str,
+        camera_name: str,
+        cam_frames: list[np.ndarray],
+        cam_detections: list[list[Detection]],
+        cam_fps: float,
+        filename: str,
+    ) -> None:
+        _progress(
+            stage_key,
+            0,
+            max(min(len(cam_frames), len(cam_detections)), 1),
+            f"{camera_name.replace('_', '-')} camera",
+        )
+        try:
+            tracking_videos.append(
+                render_tracking_video(
+                    cam_frames,
+                    cam_detections,
+                    str(results_dir / filename),
+                    cam_fps,
+                    on_progress=lambda current, total: _progress(
+                        stage_key,
+                        current,
+                        total,
+                        f"{camera_name.replace('_', '-')} camera",
+                    ),
+                )
+            )
+            _progress(
+                stage_key,
+                min(len(cam_frames), len(cam_detections)),
+                max(min(len(cam_frames), len(cam_detections)), 1),
+                f"Rendered {camera_name.replace('_', '-')} tracking video",
+            )
+        except Exception as exc:
+            logger.warning("Failed to render %s tracking video: %s", camera_name, exc)
+            warnings.append(f"{camera_name} tracking video render failed: {exc}")
+
+    _render_tracking("render_on_axis", "on_axis", frames, on_detections, fps, "tracking_on_axis.mp4")
+
+    # Free on-axis frames before loading the off-axis camera so the two
+    # cameras' frames are never co-resident.
+    frames.clear()
+
+    # Stage 1b -- load off-axis frames (depth deferred).
+    _progress("load_off_axis", 0, 1, "Opening off-axis recording")
+    logger.info("Stage 1b: Loading off-axis SVO2 from %s", off_axis_path)
+    off_frames, _, off_fps, off_frame_indices = load_svo2(
+        off_axis_path,
+        on_progress=lambda current, total: _progress(
+            "load_off_axis",
+            current,
+            total,
+            "Loading off-axis frames",
+        ),
+        camera_config=camera_config,
+        load_depth=False,
+    )
+    logger.info("  Off-axis: %d frames at %.1f fps", len(off_frames), off_fps)
+    _progress("load_off_axis", 1, 1, f"Loaded {len(off_frames)} sampled frames")
+
+    # Stage 2b -- multi-pass 2D detection/tracking (off-axis).
     _progress("track_off_axis", 0, max(len(off_frames), 1), "CoTracker off-axis")
     off_tracker_detections, off_tracker_warning = _run_backend_stage(
         "cotracker",
@@ -860,21 +1022,6 @@ def run_pipeline(job: dict, on_progress: ProgressCallback = None) -> dict[str, A
     if off_tracker_warning:
         warnings.append(f"Off-axis tracker: {off_tracker_warning}")
 
-    _progress("detect_on_axis_yolo", 0, max(len(frames), 1), "YOLO on-axis")
-    on_yolo_detections, on_yolo_warning = _run_backend_stage(
-        "yolo",
-        frames,
-        query_points=None,
-        on_progress=lambda current, total: _progress(
-            "detect_on_axis_yolo",
-            current,
-            total,
-            "YOLO on-axis",
-        ),
-    )
-    if on_yolo_warning:
-        warnings.append(f"On-axis YOLO: {on_yolo_warning}")
-
     _progress("detect_off_axis_yolo", 0, max(len(off_frames), 1), "YOLO off-axis")
     off_yolo_detections, off_yolo_warning = _run_backend_stage(
         "yolo",
@@ -890,16 +1037,6 @@ def run_pipeline(job: dict, on_progress: ProgressCallback = None) -> dict[str, A
     if off_yolo_warning:
         warnings.append(f"Off-axis YOLO: {off_yolo_warning}")
 
-    _progress("detect_on_axis_color", 0, max(len(frames), 1), "Color fallback on-axis")
-    on_color_detections = _detect_color_frames(
-        frames,
-        on_progress=lambda current, total: _progress(
-            "detect_on_axis_color",
-            current,
-            total,
-            "Color fallback on-axis",
-        ),
-    )
     _progress("detect_off_axis_color", 0, max(len(off_frames), 1), "Color fallback off-axis")
     off_color_detections = _detect_color_frames(
         off_frames,
@@ -911,49 +1048,25 @@ def run_pipeline(job: dict, on_progress: ProgressCallback = None) -> dict[str, A
         ),
     )
 
-    on_detections, on_merge_summary = _merge_detection_streams(
-        on_tracker_detections,
-        on_yolo_detections,
-        on_color_detections,
-        frames[0].shape[:2] if frames else (1, 1),
-    )
+    off_frame_shape = off_frames[0].shape[:2] if off_frames else (1, 1)
     off_detections, off_merge_summary = _merge_detection_streams(
         off_tracker_detections,
         off_yolo_detections,
         off_color_detections,
-        off_frames[0].shape[:2] if off_frames else (1, 1),
+        off_frame_shape,
     )
-    logger.info("  On-axis merged detections summary: %s", on_merge_summary)
     logger.info("  Off-axis merged detections summary: %s", off_merge_summary)
-    warnings.append(f"On-axis detection mix: {on_merge_summary}")
     warnings.append(f"Off-axis detection mix: {off_merge_summary}")
 
-    on_detections, on_refine_summary = _refine_detection_stream(
-        on_detections,
-        frames[0].shape[:2] if frames else (1, 1),
-    )
     off_detections, off_refine_summary = _refine_detection_stream(
         off_detections,
-        off_frames[0].shape[:2] if off_frames else (1, 1),
+        off_frame_shape,
     )
-    logger.info("  On-axis refined detections summary: %s", on_refine_summary)
     logger.info("  Off-axis refined detections summary: %s", off_refine_summary)
-    warnings.append(f"On-axis refinement: {on_refine_summary}")
     warnings.append(f"Off-axis refinement: {off_refine_summary}")
 
-    tracking_videos: list[str] = []
-    tracking_csvs: list[str] = []
-
-    # Persist per-frame 2D detections for playback/reanalysis.
+    # Persist per-frame 2D detections for playback/reanalysis (off-axis).
     try:
-        tracking_csvs.append(
-            write_detection_csv(
-                on_detections,
-                str(results_dir / "tracking_on_axis.csv"),
-                fps,
-                "on_axis",
-            )
-        )
         tracking_csvs.append(
             write_detection_csv(
                 off_detections,
@@ -962,15 +1075,6 @@ def run_pipeline(job: dict, on_progress: ProgressCallback = None) -> dict[str, A
                 "off_axis",
             )
         )
-        if _has_any_detections(on_tracker_detections):
-            tracking_csvs.append(
-                write_detection_csv(
-                    on_tracker_detections,
-                    str(results_dir / "tracking_on_axis_cotracker.csv"),
-                    fps,
-                    "on_axis_cotracker",
-                )
-            )
         if _has_any_detections(off_tracker_detections):
             tracking_csvs.append(
                 write_detection_csv(
@@ -980,15 +1084,6 @@ def run_pipeline(job: dict, on_progress: ProgressCallback = None) -> dict[str, A
                     "off_axis_cotracker",
                 )
             )
-        if _has_any_detections(on_yolo_detections):
-            tracking_csvs.append(
-                write_detection_csv(
-                    on_yolo_detections,
-                    str(results_dir / "tracking_on_axis_yolo.csv"),
-                    fps,
-                    "on_axis_yolo",
-                )
-            )
         if _has_any_detections(off_yolo_detections):
             tracking_csvs.append(
                 write_detection_csv(
@@ -996,15 +1091,6 @@ def run_pipeline(job: dict, on_progress: ProgressCallback = None) -> dict[str, A
                     str(results_dir / "tracking_off_axis_yolo.csv"),
                     off_fps,
                     "off_axis_yolo",
-                )
-            )
-        if _has_any_detections(on_color_detections):
-            tracking_csvs.append(
-                write_detection_csv(
-                    on_color_detections,
-                    str(results_dir / "tracking_on_axis_color.csv"),
-                    fps,
-                    "on_axis_color",
                 )
             )
         if _has_any_detections(off_color_detections):
@@ -1020,41 +1106,38 @@ def run_pipeline(job: dict, on_progress: ProgressCallback = None) -> dict[str, A
         logger.warning("Failed to write tracking CSVs: %s", exc)
         warnings.append(f"Tracking CSV export failed: {exc}")
 
-    # Stage 3 -- render tracking overlay video
-    for stage_key, camera_name, cam_frames, cam_detections, cam_fps, filename in (
-        ("render_on_axis", "on_axis", frames, on_detections, fps, "tracking_on_axis.mp4"),
-        ("render_off_axis", "off_axis", off_frames, off_detections, off_fps, "tracking_off_axis.mp4"),
-    ):
-        _progress(
-            stage_key,
-            0,
-            max(min(len(cam_frames), len(cam_detections)), 1),
-            f"{camera_name.replace('_', '-')} camera",
+    _render_tracking("render_off_axis", "off_axis", off_frames, off_detections, off_fps, "tracking_off_axis.mp4")
+
+    # Free off-axis frames -- only detections and depth are needed from here.
+    off_frames.clear()
+
+    # Open lazy depth views for the sampled frames (deferred until now; each
+    # map is decoded from the archive on access, so full-session depth never
+    # materializes in RAM).
+    _progress("load_depth", 0, 2, "Opening on-axis depth")
+    depth_maps = load_depth_maps(
+        on_axis_path, on_frame_indices, camera_config=camera_config,
+    )
+    _progress("load_depth", 1, 2, "Opening off-axis depth")
+    off_depth = load_depth_maps(
+        off_axis_path, off_frame_indices, camera_config=camera_config,
+    )
+    _progress("load_depth", 2, 2, "Depth archives ready")
+    logger.info(
+        "  Opened %d on-axis + %d off-axis depth maps (lazy)",
+        len(depth_maps),
+        len(off_depth),
+    )
+    if len(depth_maps) < len(on_detections):
+        warnings.append(
+            f"On-axis depth unavailable for {len(on_detections) - len(depth_maps)} frames"
         )
-        try:
-            tracking_videos.append(
-                render_tracking_video(
-                    cam_frames,
-                    cam_detections,
-                    str(results_dir / filename),
-                    cam_fps,
-                    on_progress=lambda current, total, _stage=stage_key, _camera=camera_name: _progress(
-                        _stage,
-                        current,
-                        total,
-                        f"{_camera.replace('_', '-')} camera",
-                    ),
-                )
-            )
-            _progress(
-                stage_key,
-                min(len(cam_frames), len(cam_detections)),
-                max(min(len(cam_frames), len(cam_detections)), 1),
-                f"Rendered {camera_name.replace('_', '-')} tracking video",
-            )
-        except Exception as exc:
-            logger.warning("Failed to render %s tracking video: %s", camera_name, exc)
-            warnings.append(f"{camera_name} tracking video render failed: {exc}")
+        depth_maps = _pad_depth_maps(depth_maps, len(on_detections), on_frame_shape)
+    if len(off_depth) < len(off_detections):
+        warnings.append(
+            f"Off-axis depth unavailable for {len(off_detections) - len(off_depth)} frames"
+        )
+        off_depth = _pad_depth_maps(off_depth, len(off_detections), off_frame_shape)
 
     # Stage 4 -- 3D pose estimation
     _progress("estimate_poses", 0, 1, "Fusing 3D tip positions")
@@ -1082,6 +1165,11 @@ def run_pipeline(job: dict, on_progress: ProgressCallback = None) -> dict[str, A
         poses_3d = estimate_poses(on_detections, depth_maps, fps, calibration=on_calibration)
     logger.info("  Estimated %d pose records", len(poses_3d))
     _progress("estimate_poses", 1, 1, f"Calculated {len(poses_3d)} fused pose records")
+
+    # Release the depth views -- closes the archive handles (or empties the
+    # padded lists) now that pose estimation is done.
+    depth_maps.clear()
+    off_depth.clear()
 
     try:
         tracking_csvs.append(
@@ -1234,8 +1322,9 @@ def run_v2_pipeline(job: dict, on_progress: ProgressCallback = None) -> dict[str
     # can exceed 56 GB.  We stagger loading to keep peak RAM manageable:
     #   1. Load on-axis frames only (no depth) → run Pass 1 on-axis
     #   2. Load off-axis frames (no depth)     → run Pass 1 off-axis
-    #   3. Load depth for both cameras just before Pass 4 (triangulation)
-    #   4. Free depth after Pass 4, free frames after render
+    #   3. Open lazy depth views just before Pass 4 (triangulation);
+    #      maps decode from the archive on access (small LRU only)
+    #   4. Close depth after Pass 4, free frames after render
     from app.svo_loader import load_depth_maps
 
     # Phase 1: Load on-axis frames (depth deferred to pass 4)
@@ -1370,17 +1459,18 @@ def run_v2_pipeline(job: dict, on_progress: ProgressCallback = None) -> dict[str
     timings["pass3_color"] = time.monotonic() - t0
     logger.info("Pass 3 timing: %.1fs", timings["pass3_color"])
 
-    # Phase 3: Load depth maps just before triangulation (deferred loading)
-    _progress("load_depth", 0, 2, "Loading depth maps")
+    # Phase 3: Open lazy depth views just before triangulation (each map is
+    # decoded from the archive on access; nothing bulk-loads into RAM)
+    _progress("load_depth", 0, 2, "Opening depth archives")
     data.on_depth = load_depth_maps(
         on_axis_path, data.on_frame_indices, camera_config=camera_config,
     )
-    _progress("load_depth", 1, 2, "Loading off-axis depth")
+    _progress("load_depth", 1, 2, "Opening off-axis depth")
     data.off_depth = load_depth_maps(
         off_axis_path, data.off_frame_indices, camera_config=camera_config,
     )
-    _progress("load_depth", 2, 2, "Depth maps loaded")
-    logger.info("Loaded %d on-axis + %d off-axis depth maps",
+    _progress("load_depth", 2, 2, "Depth archives ready")
+    logger.info("Opened %d on-axis + %d off-axis depth maps (lazy)",
                 len(data.on_depth), len(data.off_depth))
 
     # Pass 4: Stereo triangulation (CPU)
@@ -1393,7 +1483,8 @@ def run_v2_pipeline(job: dict, on_progress: ProgressCallback = None) -> dict[str
     timings["pass4_triangulation"] = time.monotonic() - t0
     logger.info("Pass 4 timing: %.1fs", timings["pass4_triangulation"])
 
-    # Free depth maps — no longer needed after triangulation
+    # Release the depth views — closes the archive handles (clear() on a
+    # LazyDepthSequence is an alias for close())
     data.on_depth.clear()
     data.off_depth.clear()
     logger.info("Freed depth maps from memory")

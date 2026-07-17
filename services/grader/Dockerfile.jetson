@@ -1,0 +1,59 @@
+# Jetson (aarch64/JetPack) grader image for degraded local grading.
+#
+# The default services/grader/Dockerfile uses python:3.10-slim, which on
+# aarch64 can only get CPU-only torch (PyPI publishes no CUDA wheels for
+# Jetson). This image builds on NVIDIA's l4t-pytorch base instead, which
+# ships a CUDA-enabled torch + torchvision matched to the JetPack/L4T
+# release, so the ultralytics install below finds torch already satisfied
+# and does not pull a CPU wheel on top of it.
+#
+# Only the v1 pipeline (YOLO11-pose + color detection) runs here -- SAM2 and
+# CoTracker are deliberately not installed (see requirements.v1.txt) and
+# PIPELINE_MODE=v1 is baked in, so results are labelled
+# grading_mode='local_degraded' and never overwrite a cloud_full grade.
+#
+# Picking L4T_TAG -- it must match the JetPack/L4T release on the device:
+#   cat /etc/nv_tegra_release
+#   # e.g. "# R36 (release), REVISION: 2.0, ..."  ->  L4T r36.2.0
+# then pick the closest tag from
+#   https://catalog.ngc.nvidia.com/orgs/nvidia/containers/l4t-pytorch/tags
+#   JetPack 6.0   (L4T r36.2)   -> r36.2.0-pth2.1-py3
+#   JetPack 5.1.2 (L4T r35.4.1) -> r35.4.1-pth2.1-py3
+#
+# Build (from the repo root, via the overlay):
+#   docker compose -f docker-compose.yml -f docker-compose.jetson.yml build grader
+# or directly:
+#   docker build -f Dockerfile.jetson --build-arg L4T_TAG=r36.2.0-pth2.1-py3 .
+#
+# YOLO TensorRT (optional, faster inference): export the active YOLO model to
+# a TensorRT engine ON THE DEVICE (engines are not portable across GPUs or
+# TensorRT versions), then register the .engine file as the active yolo model
+# in the Models UI -- ultralytics loads .pt and .engine through the same
+# constructor (see app/backends/yolo_backend.py):
+#   docker compose -f docker-compose.yml -f docker-compose.jetson.yml \
+#     exec grader yolo export model=/data/models/<model>.pt format=engine half=True
+# See deploy/jetson-local-grading.md for details.
+
+ARG L4T_TAG=r36.2.0-pth2.1-py3
+FROM nvcr.io/nvidia/l4t-pytorch:${L4T_TAG}
+
+WORKDIR /opt/grader
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        ffmpeg \
+        libglib2.0-0 \
+        libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.v1.txt .
+RUN pip3 install --no-cache-dir --upgrade pip && \
+    pip3 install --no-cache-dir -r requirements.v1.txt
+
+COPY app/ app/
+
+# v1 = degraded YOLO+color pipeline; results carry grading_mode='local_degraded'.
+ENV PYTHONUNBUFFERED=1 \
+    PIPELINE_MODE=v1
+
+CMD ["python3", "-m", "app.worker"]

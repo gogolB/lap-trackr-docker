@@ -41,6 +41,9 @@ class User(Base):
         String(255), unique=True, index=True, nullable=False
     )
     hashed_password: Mapped[str] = mapped_column(String(255), nullable=False)
+    role: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="trainee", server_default="trainee"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
     )
@@ -64,6 +67,9 @@ class Session(Base):
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
     )
     stopped_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    job_started_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
     status: Mapped[SessionStatus] = mapped_column(
@@ -104,6 +110,7 @@ class GradingResult(Base):
     )
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     warnings: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    grading_mode: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     session: Mapped["Session"] = relationship("Session", back_populates="grading_result")
 
